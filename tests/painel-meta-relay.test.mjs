@@ -119,6 +119,29 @@ test("DM47-03 Painel Relay: registra canal com licenca ativa, responde hub.chall
       .all()
       .map((c) => c.name);
     assert.equal(cols.some((c) => /access_token|app_secret/i.test(c)), false);
+
+    // 5. Rotas admin bloqueiam sem auth (401) e funcionam com token admin + gravam meta_relay_logs
+    const unauthRes = await fetch(`${painel.baseUrl}/api/admin/meta-relay/channels`);
+    assert.equal(unauthRes.status, 401);
+
+    const logRows = painel.licenseHub.db
+      .prepare("SELECT event_kind, status, acked_at FROM meta_relay_logs WHERE channel_id = ? ORDER BY created_at ASC;")
+      .all(regJson.channel_id);
+    assert.ok(logRows.some((r) => r.event_kind === "hub_challenge" && r.status === "verified"));
+    assert.ok(logRows.some((r) => r.status === "acked" && Boolean(r.acked_at)));
+
+    // 6. Stream SSE envia X-Accel-Buffering: no para nao travar em Nginx/aaPanel
+    const abortCtrl = new AbortController();
+    const sseRes = await fetch(`${painel.baseUrl}/api/relay/meta/stream`, {
+      headers: {
+        "x-relay-channel-id": regJson.channel_id,
+        "x-relay-secret": regJson.channel_secret,
+      },
+      signal: abortCtrl.signal,
+    });
+    assert.equal(sseRes.status, 200);
+    assert.equal(sseRes.headers.get("x-accel-buffering"), "no");
+    abortCtrl.abort();
   } finally {
     await painel.close();
   }

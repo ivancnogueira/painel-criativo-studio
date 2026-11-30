@@ -272,5 +272,23 @@ export function ensureSchemaAndMigrations(db) {
     );
 
     CREATE INDEX IF NOT EXISTS idx_meta_relay_queue_channel ON meta_relay_queue(channel_id, created_at);
+
+    CREATE TABLE IF NOT EXISTS meta_relay_logs (
+      id TEXT PRIMARY KEY,
+      channel_id TEXT NOT NULL,
+      event_id TEXT,
+      event_kind TEXT NOT NULL,
+      status TEXT NOT NULL,
+      http_status INTEGER NOT NULL DEFAULT 200,
+      has_signature INTEGER NOT NULL DEFAULT 0,
+      pushed_sse_count INTEGER NOT NULL DEFAULT 0,
+      summary TEXT,
+      payload_preview TEXT,
+      created_at TEXT NOT NULL,
+      acked_at TEXT
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_meta_relay_logs_created ON meta_relay_logs(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_meta_relay_logs_channel ON meta_relay_logs(channel_id, created_at DESC);
   `);
 }

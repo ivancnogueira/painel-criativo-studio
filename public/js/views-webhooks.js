@@ -17,6 +17,7 @@ import {
 } from "./core/api.js";
 import { refreshDashboardData, store } from "./core/state.js";
 import { registerView } from "./core/router.js";
+import { renderMetaRelayLiveTab, stopMetaRelayLiveStream } from "./views-meta-relay.js";
 
 ensureStylesheet("/styles/views.css");
 
@@ -44,6 +45,7 @@ let activeListenPoller = null;
 let activeCountdownTimer = null;
 
 function stopListenTimers() {
+  stopMetaRelayLiveStream();
   if (activeListenPoller) {
     clearInterval(activeListenPoller);
     activeListenPoller = null;
@@ -385,6 +387,9 @@ registerView("webhooks", {
       if (subMode === "catalog") return renderCatalog();
       if (subMode === "config") return await renderConfigWizard();
       if (subMode === "deliveries") return renderDeliveriesTab();
+      if (subMode === "meta_relay") {
+        return await renderMetaRelayLiveTab({ root, headerTabsHtml, bindHeaderTabs });
+      }
       if (subMode === "simulator") return renderSimulatorTab();
       return renderIntegrationsList();
     }
@@ -400,6 +405,7 @@ registerView("webhooks", {
             <div class="tab-switch">
               <button type="button" class="tab-btn ${activeTab === "list" ? "active" : ""}" data-wh-tab="list">Integrações (${integrations.length})</button>
               <button type="button" class="tab-btn ${activeTab === "deliveries" ? "active" : ""}" data-wh-tab="deliveries">Entregas & Logs</button>
+              <button type="button" class="tab-btn ${activeTab === "meta_relay" ? "active" : ""}" data-wh-tab="meta_relay">Relay Instagram (Ao Vivo)</button>
               <button type="button" class="tab-btn ${activeTab === "simulator" ? "active" : ""}" data-wh-tab="simulator">Simulador</button>
             </div>
             <button type="button" class="btn btn-primary" id="btn-new-integration">+ Nova Integração</button>

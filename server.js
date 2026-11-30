@@ -54,7 +54,10 @@ export function createPainelApp(options = {}) {
   const licenseHub = createLicenseHub(options.licenseHub || {});
   const salesRouter = createSalesWebhooksRouter(licenseHub, options.salesWebhooks || {});
   const integrationsRouter = createIntegrationsWebhooksRouter(licenseHub, options.integrations || {});
-  const metaRelayRouter = createMetaWebhookRelayRouter({ db: licenseHub.db });
+  const metaRelayRouter = createMetaWebhookRelayRouter({
+    db: licenseHub.db,
+    requireAdmin: licenseHub.requireAdmin,
+  });
 
   app.use("/api", licenseHub.router);
   app.use("/api", metaRelayRouter);
