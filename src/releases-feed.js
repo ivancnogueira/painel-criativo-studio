@@ -23,6 +23,7 @@ function resolveInstallServerScript() {
   const candidates = [
     path.resolve(__dirname, "../scripts/install-server.sh"),
     path.resolve(process.cwd(), "scripts/install-server.sh"),
+    path.resolve(__dirname, "../../criativoos/scripts/install-server.sh"),
     path.resolve(__dirname, "../../criativo-ai-studio-online/scripts/install-server.sh"),
   ];
   for (const candidate of candidates) {
