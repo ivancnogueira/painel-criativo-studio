@@ -14,6 +14,122 @@ function safeEqualText(a, b) {
   return bufA.length > 0 && bufA.length === bufB.length && timingSafeEqual(bufA, bufB);
 }
 
+function maskMetaId(value) {
+  const s = String(value ?? "").trim();
+  if (!s) return "••••";
+  if (s.length <= 4) return "••••";
+  return `••••${s.slice(-4)}`;
+}
+
+function maskMetaText(value) {
+  const s = String(value ?? "");
+  if (!s) return "";
+  return `[mascarado · ${s.length} chars]`;
+}
+
+function sanitizeMessagingItem(msg) {
+  if (!msg || typeof msg !== "object") return {};
+  const out = {};
+  if (msg.sender) out.sender = { id: maskMetaId(msg.sender.id) };
+  if (msg.recipient) out.recipient = { id: maskMetaId(msg.recipient.id) };
+  if (msg.timestamp !== undefined) out.timestamp = msg.timestamp;
+  if (msg.message) {
+    const m = msg.message;
+    out.message = {
+      mid: m.mid ? maskMetaId(m.mid) : undefined,
+      is_echo: m.is_echo === true ? true : undefined,
+      is_deleted: m.is_deleted === true ? true : undefined,
+      is_unsupported: m.is_unsupported === true ? true : undefined,
+      text: typeof m.text === "string" ? maskMetaText(m.text) : undefined,
+      attachments: Array.isArray(m.attachments)
+        ? m.attachments.map((a) => ({ type: String(a?.type || "attachment") }))
+        : undefined,
+      quick_reply: m.quick_reply ? { payload: "[mascarado]" } : undefined,
+      reply_to: m.reply_to
+        ? {
+            mid: m.reply_to.mid ? maskMetaId(m.reply_to.mid) : undefined,
+            story: m.reply_to.story ? { id: maskMetaId(m.reply_to.story.id) } : undefined,
+          }
+        : undefined,
+    };
+  }
+  if (msg.postback) {
+    out.postback = {
+      mid: msg.postback.mid ? maskMetaId(msg.postback.mid) : undefined,
+      title: msg.postback.title ? maskMetaText(msg.postback.title) : undefined,
+      payload: msg.postback.payload ? `[mascarado · ${String(msg.postback.payload).length} chars]` : undefined,
+    };
+  }
+  if (msg.read) out.read = { mid: msg.read.mid ? maskMetaId(msg.read.mid) : undefined, watermark: msg.read.watermark };
+  if (msg.reaction) out.reaction = { action: msg.reaction.action, reaction: msg.reaction.reaction ? "[emoji]" : undefined };
+  if (msg.message_edit) out.message_edit = { mid: maskMetaId(msg.message_edit.mid), num_edit: msg.message_edit.num_edit };
+  if (msg.pass_thread_control) out.pass_thread_control = { new_owner_app_id: maskMetaId(msg.pass_thread_control.new_owner_app_id) };
+  if (msg.take_thread_control) out.take_thread_control = { previous_owner_app_id: maskMetaId(msg.take_thread_control.previous_owner_app_id) };
+  if (msg.request_thread_control) out.request_thread_control = { requested_owner_app_id: maskMetaId(msg.request_thread_control.requested_owner_app_id) };
+  const knownKeys = new Set([
+    "sender",
+    "recipient",
+    "timestamp",
+    "message",
+    "postback",
+    "read",
+    "reaction",
+    "message_edit",
+    "pass_thread_control",
+    "take_thread_control",
+    "request_thread_control",
+  ]);
+  const extraKeys = Object.keys(msg).filter((k) => !knownKeys.has(k));
+  if (extraKeys.length > 0) out.extra_keys = extraKeys;
+  return out;
+}
+
+function sanitizeMetaPayloadForAudit(rawBody) {
+  try {
+    const parsed = JSON.parse(rawBody);
+    if (parsed?.criativo_relay_ping === true) {
+      return JSON.stringify(parsed);
+    }
+    const entries = Array.isArray(parsed?.entry) ? parsed.entry : [];
+    const safeEntries = entries.map((entry) => {
+      const safeEntry = {
+        id: entry?.id ? maskMetaId(entry.id) : undefined,
+        time: entry?.time,
+      };
+      if (Array.isArray(entry?.changes)) {
+        safeEntry.changes = entry.changes.map((ch) => {
+          const val = ch?.value || {};
+          return {
+            field: String(ch?.field || "change"),
+            value: {
+              id: val.id ? maskMetaId(val.id) : undefined,
+              comment_id: val.comment_id ? maskMetaId(val.comment_id) : undefined,
+              parent_id: val.parent_id ? maskMetaId(val.parent_id) : undefined,
+              media: val.media ? { id: maskMetaId(val.media.id), media_product_type: val.media.media_product_type } : undefined,
+              from: val.from ? { id: maskMetaId(val.from.id), username: val.from.username ? "@••••" : undefined } : undefined,
+              text: typeof val.text === "string" ? maskMetaText(val.text) : undefined,
+            },
+          };
+        });
+      }
+      if (Array.isArray(entry?.messaging)) {
+        safeEntry.messaging = entry.messaging.map(sanitizeMessagingItem);
+      }
+      if (Array.isArray(entry?.standby)) {
+        safeEntry.standby = entry.standby.map(sanitizeMessagingItem);
+      }
+      return safeEntry;
+    });
+    return JSON.stringify({
+      privacy_mode: "zero_trust_masked",
+      object: parsed?.object || "instagram",
+      entry: safeEntries,
+    });
+  } catch {
+    return JSON.stringify({ privacy_mode: "zero_trust_masked", raw_length: String(rawBody || "").length });
+  }
+}
+
 function summarizeMetaPayload(rawBody) {
   try {
     const parsed = JSON.parse(rawBody);
@@ -29,20 +145,55 @@ function summarizeMetaPayload(rawBody) {
         const field = String(ch?.field || "change");
         kinds.add(field);
         const val = ch?.value || {};
-        if (!detail && (val.text || val.comment_id || val.id)) {
-          const user = val.from?.username ? `@${val.from.username}` : val.from?.id || "usuário";
-          detail = `${field}: ${user} -> "${String(val.text || "").slice(0, 80)}"`;
+        if (!detail) {
+          const len = typeof val.text === "string" ? val.text.length : 0;
+          const mediaMask = val.media?.id ? ` · mídia ${maskMetaId(val.media.id)}` : "";
+          const replyTag = val.parent_id ? " (resposta)" : "";
+          detail = `${field}${replyTag}${mediaMask} · conteúdo mascarado (${len} chars)`;
         }
       }
       const messaging = Array.isArray(entry?.messaging) ? entry.messaging : [];
       for (const msg of messaging) {
         if (msg?.postback) {
           kinds.add("messaging_postbacks");
-          if (!detail) detail = `postback: "${String(msg.postback.title || msg.postback.payload || "").slice(0, 80)}"`;
+          if (!detail) detail = "postback: clique em botão recebido (conteúdo mascarado)";
+        } else if (msg?.message?.quick_reply) {
+          kinds.add("quick_reply");
+          if (!detail) detail = "quick_reply: resposta rápida clicada (conteúdo mascarado)";
         } else if (msg?.message) {
           const isEcho = msg.message.is_echo === true;
           kinds.add(isEcho ? "message_echo" : "messages");
-          if (!detail) detail = `${isEcho ? "echo" : "dm"}: "${String(msg.message.text || "[anexo]").slice(0, 80)}"`;
+          if (!detail) {
+            const len = typeof msg.message.text === "string" ? msg.message.text.length : 0;
+            const kindLabel = len > 0 ? `texto mascarado · ${len} chars` : "anexo/mídia";
+            detail = isEcho ? `echo próprio (${kindLabel})` : `Direct recebido (${kindLabel})`;
+          }
+        } else if (msg?.read) {
+          kinds.add("messaging_seen");
+          if (!detail) detail = "Confirmação de leitura (messaging_seen)";
+        } else if (msg?.reaction) {
+          kinds.add("messaging_reaction");
+          if (!detail) detail = `Reação em mensagem (${String(msg.reaction.action || "react")})`;
+        } else if (msg?.message_edit) {
+          kinds.add("message_edit");
+          if (!detail) detail = "Edição de mensagem recebida";
+        } else if (msg?.pass_thread_control || msg?.take_thread_control || msg?.request_thread_control) {
+          kinds.add("messaging_handover");
+          if (!detail) detail = "Evento de Handover Protocol (controle de conversa alterado)";
+        } else if (msg && typeof msg === "object") {
+          const keys = Object.keys(msg).filter((k) => !["sender", "recipient", "timestamp"].includes(k));
+          if (keys.length > 0) {
+            kinds.add(keys[0]);
+            if (!detail) detail = `Evento messaging [${keys.join(", ")}]`;
+          }
+        }
+      }
+      const standby = Array.isArray(entry?.standby) ? entry.standby : [];
+      for (const st of standby) {
+        kinds.add("standby");
+        if (!detail) {
+          const stType = st?.postback ? "postback" : st?.message ? "mensagem" : "evento";
+          detail = `STANDBY (${stType}) — outro app/inbox detém controle da conversa`;
         }
       }
     }
@@ -221,7 +372,7 @@ export function createMetaWebhookRelayRouter({ db, requireAdmin } = {}) {
       hasSignature: Boolean(sigHeader),
       pushedSseCount: pushedCount,
       summary: metaInfo.summary,
-      payloadPreview: rawBody,
+      payloadPreview: sanitizeMetaPayloadForAudit(rawBody),
     });
 
     return { eventId, pushedCount };
@@ -466,7 +617,11 @@ export function createMetaWebhookRelayRouter({ db, requireAdmin } = {}) {
       .all();
 
     const host = req.get("x-forwarded-host") || req.get("host") || "";
-    const proto = req.get("x-forwarded-proto") || req.protocol || "https";
+    const isLocalHost = /^(localhost|127\.0\.0\.1)(:\d+)?$/i.test(host);
+    const rawProto = String(req.get("x-forwarded-proto") || req.protocol || "https")
+      .split(",")[0]
+      .trim();
+    const proto = !isLocalHost ? "https" : rawProto || "http";
     const base = host ? `${proto}://${host}` : "";
 
     const channels = rows.map((row) => ({
@@ -480,13 +635,33 @@ export function createMetaWebhookRelayRouter({ db, requireAdmin } = {}) {
   router.get("/admin/meta-relay/logs", adminGuard, (req, res) => {
     const channelId = String(req.query.channel_id || "").trim();
     const limit = Math.max(10, Math.min(200, Number(req.query.limit || 80)));
-    const logs = channelId
+    const rawLogs = channelId
       ? db
           .prepare("SELECT * FROM meta_relay_logs WHERE channel_id = ? ORDER BY created_at DESC LIMIT ?;")
           .all(channelId, limit)
       : db
           .prepare("SELECT * FROM meta_relay_logs ORDER BY created_at DESC LIMIT ?;")
           .all(limit);
+
+    // Sanitiza também eventuais registros legados gravados antes do mascaramento Zero-Trust
+    const logs = rawLogs.map((row) => {
+      if (!row?.payload_preview) return row;
+      try {
+        const parsed = JSON.parse(row.payload_preview);
+        if (parsed?.privacy_mode === "zero_trust_masked" || parsed?.criativo_relay_ping === true) {
+          return row;
+        }
+        const metaInfo = summarizeMetaPayload(row.payload_preview);
+        return {
+          ...row,
+          event_kind: metaInfo.kind || row.event_kind,
+          summary: metaInfo.summary,
+          payload_preview: sanitizeMetaPayloadForAudit(row.payload_preview),
+        };
+      } catch {
+        return row;
+      }
+    });
     return res.json({ ok: true, logs });
   });
 

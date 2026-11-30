@@ -125,10 +125,15 @@ test("DM47-03 Painel Relay: registra canal com licenca ativa, responde hub.chall
     assert.equal(unauthRes.status, 401);
 
     const logRows = painel.licenseHub.db
-      .prepare("SELECT event_kind, status, acked_at FROM meta_relay_logs WHERE channel_id = ? ORDER BY created_at ASC;")
+      .prepare("SELECT event_kind, status, summary, payload_preview, acked_at FROM meta_relay_logs WHERE channel_id = ? ORDER BY created_at ASC;")
       .all(regJson.channel_id);
     assert.ok(logRows.some((r) => r.event_kind === "hub_challenge" && r.status === "verified"));
-    assert.ok(logRows.some((r) => r.status === "acked" && Boolean(r.acked_at)));
+    const ackedRow = logRows.find((r) => r.status === "acked" && Boolean(r.acked_at));
+    assert.ok(ackedRow);
+    // Zero-Trust: o texto do comentario NAO pode vazar no summary nem no payload_preview do Painel
+    assert.equal(String(ackedRow.summary || "").includes("QUERO"), false);
+    assert.equal(String(ackedRow.payload_preview || "").includes("QUERO"), false);
+    assert.ok(String(ackedRow.payload_preview || "").includes("zero_trust_masked"));
 
     // 6. Stream SSE envia X-Accel-Buffering: no para nao travar em Nginx/aaPanel
     const abortCtrl = new AbortController();
