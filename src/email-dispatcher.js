@@ -38,15 +38,23 @@ function escapeHtml(text) {
 }
 
 function planLimitsText(license) {
-  const servers = license.max_servers < 0 ? "Ilimitados" : `${license.max_servers} servidor(es)`;
-  const machines = `${license.custom_max_machines ?? license.max_machines} computador(es)`;
+  const maxSrv = license.effective_max_servers ?? license.max_servers;
+  const extraSrv = Number(license.extra_servers || 0);
+  const baseSrv = license.base_max_servers ?? license.max_servers;
+  const servers =
+    maxSrv < 0
+      ? "Ilimitados"
+      : extraSrv > 0 && license.custom_max_servers === null
+        ? `${maxSrv} servidor(es) (${baseSrv} do plano + ${extraSrv} extra(s))`
+        : `${maxSrv} servidor(es)`;
+  const machines = `${license.effective_max_machines ?? license.custom_max_machines ?? license.max_machines} computador(es)`;
   const planMap = {
     individual: "Licença Individual",
     agencia_10: "Licença Agência 10",
     agencia_ilimitada: "Licença Agência Ilimitada",
   };
   return {
-    planName: planMap[license.plan_tier] || license.plan_tier,
+    planName: license.plan_label || planMap[license.plan_tier] || license.plan_tier,
     servers,
     machines,
   };
@@ -78,6 +86,16 @@ export function buildLicenseEmailPayload({
       subject: `✨ Novo módulo liberado na sua Licença CriativoOS! (${license.license_key})`,
       headline: `Olá, ${escapeHtml(firstName)}! Upgrade ativado com sucesso ✨`,
       subtitle: "Seus novos recursos já foram vinculados à sua chave de licença atual.",
+    },
+    plan_migrated: {
+      subject: `🔁 Seu plano CriativoOS foi atualizado! (${license.license_key})`,
+      headline: `Olá, ${escapeHtml(firstName)}! Plano atualizado com sucesso 🔁`,
+      subtitle: "Seu aplicativo sincroniza sozinho; a chave abaixo é a atualizada — sua chave anterior continua compatível.",
+    },
+    extra_servers_added: {
+      subject: `➕ Servidores extras liberados na sua Licença CriativoOS! (${license.license_key})`,
+      headline: `Olá, ${escapeHtml(firstName)}! Capacidade de servidores ampliada ➕`,
+      subtitle: "Seus novos servidores/marcas já estão disponíveis e serão sincronizados automaticamente no app.",
     },
     subscription_renewed: {
       subject: `🔄 Assinatura CriativoOS renovada! (${license.license_key})`,

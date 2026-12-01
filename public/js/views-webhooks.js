@@ -25,11 +25,36 @@ const ICON_EYE = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" st
 const ICON_EDIT = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>`;
 const ICON_TRASH = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>`;
 
-const PLAN_LABELS = {
-  individual: "Individual",
-  agencia_10: "Agência 10",
-  agencia_ilimitada: "Agência Ilimitada",
-};
+const FALLBACK_WEBHOOK_PLANS = [
+  { slug: "individual", plan_tier: "individual", nome_exibicao: "Individual" },
+  { slug: "agencia_10", plan_tier: "agencia_10", nome_exibicao: "Agência 10" },
+  { slug: "agencia_ilimitada", plan_tier: "agencia_ilimitada", nome_exibicao: "Agência Ilimitada" },
+];
+
+function getWebhookPlansList() {
+  const list = store.get().plans;
+  return Array.isArray(list) && list.length > 0 ? list : FALLBACK_WEBHOOK_PLANS;
+}
+
+function getWebhookPlanLabel(slug) {
+  const key = String(slug || "").trim().toLowerCase();
+  if (!key) return "-";
+  const map = store.get().plansMap || {};
+  return map[key]?.nome_exibicao || FALLBACK_WEBHOOK_PLANS.find((p) => p.slug === key)?.nome_exibicao || slug;
+}
+
+function renderWebhookPlanOptionsHtml(selectedSlug) {
+  const list = getWebhookPlansList();
+  const target = String(selectedSlug || "").trim().toLowerCase();
+  const opts = list.map((p) => {
+    const slug = p.slug || p.plan_tier;
+    return `<option value="${escapeHtml(slug)}" ${slug === target ? "selected" : ""}>${escapeHtml(p.nome_exibicao)}</option>`;
+  });
+  if (target && !list.some((p) => (p.slug || p.plan_tier) === target)) {
+    opts.push(`<option value="${escapeHtml(target)}" selected>${escapeHtml(getWebhookPlanLabel(target))}</option>`);
+  }
+  return opts.join("");
+}
 
 const LEGACY_GATEWAYS = [
   { id: "hotmart", name: "Hotmart", field: "hotmartHottok", header: "X-Hotmart-Hottok", hint: "Hottok" },
@@ -252,17 +277,17 @@ async function openDeliveryInspector(deliveryId, onAfterAction) {
                     <label class="field"><span>Ação</span>
                       <select id="rp-action">
                         <option value="grant_plan">Liberar Plano</option>
+                        <option value="add_extra_servers">Adicionar servidores extras (+N)</option>
                         <option value="add_upgrades_only">Apenas Adicionar Upgrades</option>
                       </select>
                     </label>
                   </div>
                   <div class="grid-2">
-                    <label class="field"><span>Plano</span>
-                      <select id="rp-plan">
-                        <option value="individual">Individual</option>
-                        <option value="agencia_10">Agência 10</option>
-                        <option value="agencia_ilimitada">Agência Ilimitada</option>
-                      </select>
+                    <label class="field" id="rp-plan-wrap"><span>Plano</span>
+                      <select id="rp-plan">${renderWebhookPlanOptionsHtml("individual")}</select>
+                    </label>
+                    <label class="field" id="rp-extra-delta-wrap" style="display:none;"><span>Servidores extras (+N)</span>
+                      <input type="number" id="rp-extra-delta" min="1" max="100" value="1" />
                     </label>
                     <div class="field"><span>Upgrades</span>
                       <div class="check-row">
@@ -318,6 +343,17 @@ async function openDeliveryInspector(deliveryId, onAfterAction) {
             setButtonLoading(btn, false);
           }
         });
+        const rpActionEl = root.querySelector("#rp-action");
+        const rpPlanWrap = root.querySelector("#rp-plan-wrap");
+        const rpDeltaWrap = root.querySelector("#rp-extra-delta-wrap");
+        const syncRpFields = () => {
+          const isExtra = rpActionEl?.value === "add_extra_servers";
+          if (rpDeltaWrap) rpDeltaWrap.style.display = isExtra ? "" : "none";
+          if (rpPlanWrap) rpPlanWrap.style.display = isExtra ? "none" : "";
+        };
+        rpActionEl?.addEventListener("change", syncRpFields);
+        syncRpFields();
+
         root.querySelector("#resolve-pending-form")?.addEventListener("submit", async (e) => {
           e.preventDefault();
           const btn = root.querySelector("#btn-resolve-pending");
@@ -325,6 +361,8 @@ async function openDeliveryInspector(deliveryId, onAfterAction) {
           const addUpgrades = [];
           if (root.querySelector("#rp-upg-bonus")?.checked) addUpgrades.push("bonus");
           if (root.querySelector("#rp-upg-video")?.checked) addUpgrades.push("video");
+          const chosenAction = rpActionEl?.value || "grant_plan";
+          const extraDelta = Math.max(1, Number.parseInt(root.querySelector("#rp-extra-delta")?.value || "1", 10) || 1);
           try {
             const resResolve = await api(
               `/api/admin/integrations/${encodeURIComponent(d.integration_id)}/resolve-pending/${encodeURIComponent(d.id)}`,
@@ -333,8 +371,9 @@ async function openDeliveryInspector(deliveryId, onAfterAction) {
                 body: JSON.stringify({
                   matchField: d.product_id ? "product_id" : "offer_name",
                   matchValue: root.querySelector("#rp-match-value").value.trim(),
-                  ruleAction: root.querySelector("#rp-action").value,
+                  ruleAction: chosenAction,
                   planTier: root.querySelector("#rp-plan").value,
+                  extraServersDelta: chosenAction === "add_extra_servers" ? extraDelta : 0,
                   addUpgrades,
                   saveRule: true,
                 }),
@@ -359,8 +398,8 @@ async function openDeliveryInspector(deliveryId, onAfterAction) {
 registerView("webhooks", {
   async render(root, ctx) {
     stopListenTimers();
-    if (!store.get().platforms?.length || !store.get().integrations) {
-      await refreshDashboardData(["platforms", "integrations", "deliveries", "webhooksConfig"]);
+    if (!store.get().platforms?.length || !store.get().integrations || !store.get().plans?.length) {
+      await refreshDashboardData(["platforms", "integrations", "deliveries", "webhooksConfig", "plans"]);
     }
 
     let state = store.get();
@@ -455,7 +494,7 @@ registerView("webhooks", {
                     .map((intItem) => {
                       const modeText =
                         intItem.deliveryMode === "direct"
-                          ? `Plano fixo: ${PLAN_LABELS[intItem.fixedPlanTier] || intItem.fixedPlanTier}`
+                          ? `Plano fixo: ${getWebhookPlanLabel(intItem.fixedPlanTier)}`
                           : `Roteamento (${intItem.rulesCount} ${intItem.rulesCount === 1 ? "regra" : "regras"})`;
                       return `
                         <article class="integration-card">
@@ -712,6 +751,7 @@ registerView("webhooks", {
         matchValue: r.match_value || "",
         ruleAction: r.rule_action || "grant_plan",
         planTier: r.plan_tier || "individual",
+        extraServersDelta: r.extra_servers_delta ? Number(r.extra_servers_delta) : 1,
         addUpgrades: r.addUpgrades || [],
         durationDays: r.duration_days || "",
         defaultAmountReais: r.default_amount_cents ? (Number(r.default_amount_cents) / 100).toFixed(2) : "",
@@ -783,11 +823,7 @@ registerView("webhooks", {
                 deliveryMode === "direct"
                   ? `<div class="grid-3">
                       <label class="field"><span>Plano liberado</span>
-                        <select id="wiz-fixed-plan">
-                          <option value="individual" ${fixedPlanTier === "individual" ? "selected" : ""}>Individual</option>
-                          <option value="agencia_10" ${fixedPlanTier === "agencia_10" ? "selected" : ""}>Agência 10</option>
-                          <option value="agencia_ilimitada" ${fixedPlanTier === "agencia_ilimitada" ? "selected" : ""}>Agência Ilimitada</option>
-                        </select>
+                        <select id="wiz-fixed-plan">${renderWebhookPlanOptionsHtml(fixedPlanTier)}</select>
                       </label>
                       <label class="field"><span>Validade em dias (vazio = vitalícia)</span>
                         <input type="number" min="1" id="wiz-fixed-days" value="${escapeHtml(fixedDurationDays)}" placeholder="Ex.: 30 ou 365" />
@@ -917,7 +953,15 @@ registerView("webhooks", {
                         <div class="preview-kv"><small>Ação / Status</small><strong>${escapeHtml(extracted.eventAction.toUpperCase())} (${escapeHtml(extracted.eventName)})</strong></div>
                         <div class="preview-kv"><small>Valor / Método</small><strong>${escapeHtml(formatMoney(extracted.amountCents, extracted.currency))} · ${escapeHtml(extracted.paymentMethod || "-")}</strong></div>
                         <div class="preview-kv"><small>Produto Detectado</small><strong>${escapeHtml(extracted.productId || extracted.offerName || "-")}</strong></div>
-                        <div class="preview-kv"><small>Regra Aplicada</small><strong>${ruleRes?.matched ? escapeHtml(`${ruleRes.ruleAction} → ${PLAN_LABELS[ruleRes.planTier] || ruleRes.planTier}`) : "Aguardando regra"}</strong></div>
+                        <div class="preview-kv"><small>Regra Aplicada</small><strong>${
+                          ruleRes?.matched
+                            ? escapeHtml(
+                                ruleRes.ruleAction === "add_extra_servers"
+                                  ? `add_extra_servers → +${ruleRes.extraServersDelta || 1} srv`
+                                  : `${ruleRes.ruleAction} → ${getWebhookPlanLabel(ruleRes.planTier)}`,
+                              )
+                            : "Aguardando regra"
+                        }</strong></div>
                       </div>
                     </div>`
                   : ""
@@ -1048,15 +1092,15 @@ registerView("webhooks", {
                 <input type="text" data-rcol="matchValue" value="${escapeHtml(r.matchValue)}" placeholder="Ex.: PROD_AG10" />
                 <select data-rcol="ruleAction">
                   <option value="grant_plan" ${r.ruleAction === "grant_plan" ? "selected" : ""}>Liberar Plano</option>
+                  <option value="add_extra_servers" ${r.ruleAction === "add_extra_servers" ? "selected" : ""}>Servidores (+N)</option>
                   <option value="add_upgrades_only" ${r.ruleAction === "add_upgrades_only" ? "selected" : ""}>Só Upgrade</option>
                   <option value="create_new_license" ${r.ruleAction === "create_new_license" ? "selected" : ""}>Nova Chave</option>
                   <option value="ignore" ${r.ruleAction === "ignore" ? "selected" : ""}>Ignorar</option>
                 </select>
-                <select data-rcol="planTier">
-                  <option value="individual" ${r.planTier === "individual" ? "selected" : ""}>Individual</option>
-                  <option value="agencia_10" ${r.planTier === "agencia_10" ? "selected" : ""}>Agência 10</option>
-                  <option value="agencia_ilimitada" ${r.planTier === "agencia_ilimitada" ? "selected" : ""}>Ilimitada</option>
-                </select>
+                <div style="display:flex;gap:6px;align-items:center;min-width:0;">
+                  <select data-rcol="planTier" style="${r.ruleAction === "add_extra_servers" ? "display:none;" : ""}">${renderWebhookPlanOptionsHtml(r.planTier)}</select>
+                  <input type="number" min="1" max="100" data-rcol="extraServersDelta" value="${escapeHtml(r.extraServersDelta ?? 1)}" placeholder="+Srv" title="Servidores extras (+N)" style="${r.ruleAction === "add_extra_servers" ? "" : "display:none;"}" />
+                </div>
                 <div class="product-map-upgrades">
                   <label><input type="checkbox" data-rupg="bonus" ${r.addUpgrades.includes("bonus") ? "checked" : ""} /> Bônus</label>
                   <label><input type="checkbox" data-rupg="video" ${r.addUpgrades.includes("video") ? "checked" : ""} /> Vídeo</label>
@@ -1071,9 +1115,14 @@ registerView("webhooks", {
           box.querySelectorAll("[data-rule-idx]").forEach((rowEl) => {
             const idx = Number(rowEl.dataset.ruleIdx);
             rowEl.querySelectorAll("[data-rcol]").forEach((inp) => {
-              inp.addEventListener("input", () => {
+              const handleColUpdate = (evType) => {
                 rules[idx][inp.dataset.rcol] = inp.value;
-              });
+                if (inp.dataset.rcol === "ruleAction" && evType === "change") {
+                  renderRulesList();
+                }
+              };
+              inp.addEventListener("input", () => handleColUpdate("input"));
+              inp.addEventListener("change", () => handleColUpdate("change"));
             });
             rowEl.querySelectorAll("[data-rupg]").forEach((chk) => {
               chk.addEventListener("change", () => {
@@ -1200,6 +1249,7 @@ registerView("webhooks", {
             matchValue: extracted?.productId || "",
             ruleAction: "grant_plan",
             planTier: "individual",
+            extraServersDelta: 1,
             addUpgrades: [],
             durationDays: "",
             defaultAmountReais: "",
@@ -1219,6 +1269,10 @@ registerView("webhooks", {
             matchValue: r.matchValue,
             ruleAction: r.ruleAction,
             planTier: r.planTier,
+            extraServersDelta:
+              r.ruleAction === "add_extra_servers"
+                ? Math.max(1, Number.parseInt(r.extraServersDelta || "1", 10) || 1)
+                : 0,
             addUpgrades: r.addUpgrades,
             durationDays: r.durationDays ? Number(r.durationDays) : null,
             defaultAmountCents: Math.max(0, Math.round((Number(String(r.defaultAmountReais || "0").replace(",", ".")) || 0) * 100)),
@@ -1376,7 +1430,7 @@ registerView("webhooks", {
               }</td>
               <td><div>${escapeHtml(d.event_name || "-")}</div><div class="muted tabular-nums">${escapeHtml(d.transaction_id || "-")}</div></td>
               <td><div>${escapeHtml(d.buyer_name || "-")}</div><div class="muted">${escapeHtml(d.buyer_email || "-")}</div></td>
-              <td class="tabular-nums"><div>${escapeHtml(PLAN_LABELS[d.plan_tier] || d.plan_tier || "-")}</div><div class="muted">${escapeHtml(formatMoney(d.amount_cents || 0, d.currency || "BRL"))}</div></td>
+              <td class="tabular-nums"><div>${escapeHtml(getWebhookPlanLabel(d.plan_tier))}</div><div class="muted">${escapeHtml(formatMoney(d.amount_cents || 0, d.currency || "BRL"))}</div></td>
               <td>${statusBadgeHtml(d)} <span class="muted">HTTP ${escapeHtml(d.http_status ?? 200)}</span></td>
               <td class="muted tabular-nums">${escapeHtml(formatDateTime(d.processed_at))}</td>
               <td>
@@ -1473,8 +1527,20 @@ registerView("webhooks", {
                   <select id="sim-event"><option value="PURCHASE_APPROVED">PURCHASE_APPROVED (Aprovação)</option><option value="PURCHASE_REFUNDED">PURCHASE_REFUNDED (Reembolso)</option></select>
                 </label>
                 <label class="field"><span>Plano</span>
-                  <select id="sim-plan"><option value="individual">Individual</option><option value="agencia_10">Agência 10</option><option value="agencia_ilimitada">Agência Ilimitada</option></select>
+                  <select id="sim-plan">${renderWebhookPlanOptionsHtml("individual")}</select>
                 </label>
+              </div>
+              <div class="grid-3">
+                <label class="field"><span>Ação da Regra</span>
+                  <select id="sim-action">
+                    <option value="grant_plan">Liberar Plano</option>
+                    <option value="add_extra_servers">Adicionar servidores extras (+N)</option>
+                  </select>
+                </label>
+                <label class="field" id="sim-extra-delta-wrap" style="display:none;"><span>Servidores extras (+N)</span>
+                  <input type="number" id="sim-extra-delta" min="1" max="100" value="1" />
+                </label>
+                <div class="field"></div>
               </div>
               <div class="grid-3">
                 <label class="field"><span>E-mail do Comprador *</span><input type="email" id="sim-email" required placeholder="cliente@exemplo.invalid" /></label>
@@ -1492,10 +1558,20 @@ registerView("webhooks", {
         </div>
       `;
       bindHeaderTabs();
+      const simActionEl = root.querySelector("#sim-action");
+      const simDeltaWrap = root.querySelector("#sim-extra-delta-wrap");
+      const syncSimAction = () => {
+        if (simDeltaWrap) simDeltaWrap.style.display = simActionEl?.value === "add_extra_servers" ? "" : "none";
+      };
+      simActionEl?.addEventListener("change", syncSimAction);
+      syncSimAction();
+
       root.querySelector("#wh-sim-form")?.addEventListener("submit", async (e) => {
         e.preventDefault();
         const btn = root.querySelector("#btn-run-sim");
         setButtonLoading(btn, true, "Simulando...");
+        const simAction = simActionEl?.value || "grant_plan";
+        const simDelta = Math.max(1, Number.parseInt(root.querySelector("#sim-extra-delta")?.value || "1", 10) || 1);
         try {
           const res = await api("/api/admin/webhooks/simulate", {
             method: "POST",
@@ -1503,6 +1579,8 @@ registerView("webhooks", {
               provider: root.querySelector("#sim-provider").value,
               event_type: root.querySelector("#sim-event").value,
               plan_tier: root.querySelector("#sim-plan").value,
+              rule_action: simAction,
+              extra_servers_delta: simAction === "add_extra_servers" ? simDelta : 0,
               email: root.querySelector("#sim-email").value.trim(),
               name: root.querySelector("#sim-name").value.trim() || "Comprador Exemplo",
               phone: root.querySelector("#sim-phone").value.trim(),

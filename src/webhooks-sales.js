@@ -142,7 +142,7 @@ export function createSalesWebhooksRouter(hub, options = {}) {
   async function processSaleEvent({
     provider, eventName, transactionId, buyerEmail, buyerName, buyerPhone, productId, offerName,
     amountCents = 0, currency = "BRL", paymentMethod = null, rawPayload = null, isSimulated = false,
-    allowReplay = false, replayOfId = null, forcedPlanTier = null, rawSummary = {},
+    allowReplay = false, replayOfId = null, forcedPlanTier = null, forcedRuleAction = "grant_plan", forcedExtraServersDelta = 0, rawSummary = {},
   }) {
     const cfg = getWebhookSettings();
     const txId = transactionId || crypto.createHash("sha256").update(JSON.stringify(rawPayload || rawSummary)).digest("hex").slice(0, 24);
@@ -170,7 +170,10 @@ export function createSalesWebhooksRouter(hub, options = {}) {
     if (eventClass === "approved" && buyerEmail) {
       const lic = hub.issueOrUpdateLicenseFromSale({
         email: buyerEmail, customerName: buyerName, customerPhone: buyerPhone,
-        planTier: mapping.planTier, addUpgrades: mapping.addUpgrades, provider, transactionId: txId,
+        planTier: mapping.planTier, addUpgrades: mapping.addUpgrades,
+        ruleAction: forcedRuleAction || "grant_plan",
+        extraServersDelta: forcedExtraServersDelta || 0,
+        provider, transactionId: txId,
         amountCents: resolvedAmountCents, currency: resolvedCurrency, paymentMethod,
         sourceProvider: provider, isSimulated: Boolean(isSimulated),
       });
@@ -223,6 +226,7 @@ export function createSalesWebhooksRouter(hub, options = {}) {
     const {
       provider = "hotmart", event_type = "PURCHASE_APPROVED", email, name = "Cliente Teste Webhook", phone = "",
       product_id = "PROD_INDIVIDUAL", offer_name = "Licença Individual", plan_tier = null,
+      rule_action = "grant_plan", extra_servers_delta = 0,
       amount_cents = null, amount = null, currency = "BRL", payment_method = "pix",
     } = req.body || {};
 
@@ -239,7 +243,9 @@ export function createSalesWebhooksRouter(hub, options = {}) {
       provider: cleanProvider, eventName: event_type, transactionId: `sim_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`,
       buyerEmail: email, buyerName: name, buyerPhone: phone, productId: product_id, offerName: offer_name,
       amountCents: parsedCents, currency: String(currency || "BRL").toUpperCase(), paymentMethod: normalizePaymentMethod(payment_method),
-      rawPayload: req.body || {}, isSimulated: true, forcedPlanTier: plan_tier || null, rawSummary: { simulated: true },
+      rawPayload: req.body || {}, isSimulated: true, forcedPlanTier: plan_tier || null,
+      forcedRuleAction: rule_action || "grant_plan", forcedExtraServersDelta: Number(extra_servers_delta || 0),
+      rawSummary: { simulated: true },
     });
     return res.json(result);
   });

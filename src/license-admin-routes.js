@@ -9,6 +9,13 @@ export function createLicenseAdminRouter({
   PLAN_MATRIX,
   getPlanCatalog,
   savePlanCatalog,
+  listPlans,
+  getPlanBySlug,
+  createPlan,
+  updatePlan,
+  deletePlan,
+  computeEffectiveLicenseLimits,
+  migrateLicensePlan,
   processNotificationQueue,
   parseUpgradesJson,
   normalizeUpgrades,
@@ -49,11 +56,15 @@ export function createLicenseAdminRouter({
 
     const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
     const rows = db.prepare(`SELECT * FROM licenses ${whereSql} ORDER BY created_at DESC LIMIT ?;`).all(...params, limit);
-    return rows.map((row) => ({
-      ...row,
-      upgrades: parseUpgradesJson(row.upgrades_json),
-      devices: listActiveDevices(row.id),
-    }));
+    return rows.map((row) => {
+      const limits = typeof computeEffectiveLicenseLimits === "function" ? computeEffectiveLicenseLimits(row) : {};
+      return {
+        ...row,
+        ...limits,
+        upgrades: parseUpgradesJson(row.upgrades_json),
+        devices: listActiveDevices(row.id),
+      };
+    });
   }
 
   router.get("/admin/overview", requireAdmin, (_req, res) => {
@@ -105,6 +116,15 @@ export function createLicenseAdminRouter({
     return res.json({
       ok: true,
       license: lic,
+      limits: {
+        base_max_servers: lic.base_max_servers ?? lic.max_servers,
+        extra_servers: lic.extra_servers ?? 0,
+        custom_max_servers: lic.custom_max_servers ?? null,
+        effective_max_servers: lic.effective_max_servers ?? lic.max_servers,
+        effective_max_machines: lic.effective_max_machines ?? lic.custom_max_machines ?? lic.max_machines,
+        plan_label: lic.plan_label || lic.plan_tier,
+      },
+      aliases: lic.aliases || [],
       devices,
       events,
       transactions,
@@ -117,13 +137,56 @@ export function createLicenseAdminRouter({
 
   router.get("/admin/plans", requireAdmin, (_req, res) => {
     const plans = typeof getPlanCatalog === "function" ? getPlanCatalog() : PLAN_MATRIX;
-    return res.json({ ok: true, plans });
+    const rawList = typeof listPlans === "function" ? listPlans({ includeInactive: true }) : Object.values(plans);
+    const countsRows = db
+      .prepare(`SELECT plan_tier, COUNT(*) AS total FROM licenses GROUP BY plan_tier;`)
+      .all();
+    const countMap = new Map(countsRows.map((r) => [r.plan_tier, Number(r.total || 0)]));
+    const plansList = rawList.map((p) => ({
+      ...p,
+      licenses_count: countMap.get(p.slug || p.plan_tier) || 0,
+    }));
+    return res.json({ ok: true, plans, plansList });
   });
 
   router.put("/admin/plans", requireAdmin, (req, res) => {
     if (typeof savePlanCatalog !== "function") return res.status(501).json({ error: "not_supported" });
-    const plans = savePlanCatalog(req.body?.plans || req.body || {});
-    return res.json({ ok: true, plans });
+    try {
+      const plans = savePlanCatalog(req.body?.plans || req.body || {});
+      return res.json({ ok: true, plans, plansList: typeof listPlans === "function" ? listPlans() : Object.values(plans) });
+    } catch (err) {
+      return res.status(err.statusCode || 400).json({ error: err.code || "plan_error", message: err.message });
+    }
+  });
+
+  router.post("/admin/plans", requireAdmin, (req, res) => {
+    if (typeof createPlan !== "function") return res.status(501).json({ error: "not_supported" });
+    try {
+      const plan = createPlan(req.body || {});
+      return res.status(201).json({ ok: true, plan, plans: getPlanCatalog(), plansList: listPlans() });
+    } catch (err) {
+      return res.status(err.statusCode || 400).json({ error: err.code || "plan_error", message: err.message });
+    }
+  });
+
+  router.put("/admin/plans/:slug", requireAdmin, (req, res) => {
+    if (typeof updatePlan !== "function") return res.status(501).json({ error: "not_supported" });
+    try {
+      const plan = updatePlan(req.params.slug, req.body || {});
+      return res.json({ ok: true, plan, plans: getPlanCatalog(), plansList: listPlans() });
+    } catch (err) {
+      return res.status(err.statusCode || 400).json({ error: err.code || "plan_error", message: err.message });
+    }
+  });
+
+  router.delete("/admin/plans/:slug", requireAdmin, (req, res) => {
+    if (typeof deletePlan !== "function") return res.status(501).json({ error: "not_supported" });
+    try {
+      const result = deletePlan(req.params.slug);
+      return res.json({ ok: true, ...result, plans: getPlanCatalog(), plansList: listPlans() });
+    } catch (err) {
+      return res.status(err.statusCode || 400).json({ error: err.code || "plan_error", message: err.message });
+    }
   });
 
   router.get("/admin/licenses/export.csv", requireAdmin, (req, res) => {
@@ -141,6 +204,8 @@ export function createLicenseAdminRouter({
       customer_phone = "",
       plan_tier = "individual",
       upgrades = [],
+      extra_servers = 0,
+      custom_max_servers = null,
       custom_max_machines = null,
       expires_at = null,
       force_new = false,
@@ -154,6 +219,15 @@ export function createLicenseAdminRouter({
     } = req.body || {};
 
     if (!email) return res.status(400).json({ error: "missing_email", message: "E-mail do cliente é obrigatório." });
+    const catalog = typeof getPlanCatalog === "function" ? getPlanCatalog() : PLAN_MATRIX;
+    const planMeta = catalog[String(plan_tier || "individual").trim().toLowerCase()];
+    if (!planMeta) {
+      return res.status(400).json({ error: "invalid_plan", message: `Plano '${plan_tier}' não existe no catálogo.` });
+    }
+
+    const mergedInitialUpgrades = Array.from(
+      new Set([...(Array.isArray(planMeta.default_upgrades) ? planMeta.default_upgrades : []), ...(Array.isArray(upgrades) ? upgrades : [])]),
+    );
 
     const resolvedAmountCents =
       amount_cents !== null && amount_cents !== undefined && amount_cents !== ""
@@ -164,8 +238,8 @@ export function createLicenseAdminRouter({
       email,
       customerName: customer_name,
       customerPhone: customer_phone,
-      planTier: plan_tier,
-      addUpgrades: upgrades,
+      planTier: planMeta.plan_tier || plan_tier,
+      addUpgrades: mergedInitialUpgrades,
       expiresAt: expires_at || null,
       provider: "admin",
       transactionId: `adm_${Date.now()}`,
@@ -178,12 +252,27 @@ export function createLicenseAdminRouter({
       notes: notes !== null && notes !== undefined ? String(notes) : null,
     });
 
+    const extraUpdates = [];
+    const extraParams = [];
     if (custom_max_machines !== null && custom_max_machines !== "" && Number.isInteger(Number(custom_max_machines))) {
-      db.prepare(`UPDATE licenses SET custom_max_machines = ?, updated_at = ? WHERE id = ?;`).run(
-        Number(custom_max_machines),
-        new Date().toISOString(),
-        created.id,
-      );
+      extraUpdates.push("custom_max_machines = ?");
+      extraParams.push(Number(custom_max_machines));
+    }
+    if (extra_servers !== undefined && extra_servers !== null && extra_servers !== "" && Number.isFinite(Number(extra_servers))) {
+      extraUpdates.push("extra_servers = ?");
+      extraParams.push(Math.max(0, Math.round(Number(extra_servers))));
+    }
+    if (custom_max_servers !== null && custom_max_servers !== undefined && custom_max_servers !== "") {
+      const parsedSrv = Number(custom_max_servers);
+      if (Number.isInteger(parsedSrv) && (parsedSrv === -1 || parsedSrv >= 1)) {
+        extraUpdates.push("custom_max_servers = ?");
+        extraParams.push(parsedSrv);
+      }
+    }
+    if (extraUpdates.length > 0) {
+      extraUpdates.push("updated_at = ?");
+      extraParams.push(new Date().toISOString(), created.id);
+      db.prepare(`UPDATE licenses SET ${extraUpdates.join(", ")} WHERE id = ?;`).run(...extraParams);
     }
 
     const refreshed = findLicenseByKey(created.license_key);
@@ -199,7 +288,7 @@ export function createLicenseAdminRouter({
     });
   });
 
-  router.patch("/admin/licenses/:key", requireAdmin, (req, res) => {
+  router.patch("/admin/licenses/:key", requireAdmin, async (req, res) => {
     const row = findLicenseByKey(req.params.key);
     if (!row) return res.status(404).json({ error: "not_found" });
 
@@ -214,25 +303,6 @@ export function createLicenseAdminRouter({
     if (body.customer_phone !== undefined) {
       updates.push("customer_phone = ?");
       params.push(body.customer_phone ? String(body.customer_phone).trim() : null);
-    }
-    if (body.plan_tier !== undefined && PLAN_MATRIX[body.plan_tier]) {
-      const meta = PLAN_MATRIX[body.plan_tier];
-      updates.push("plan_tier = ?", "max_servers = ?", "max_machines = ?");
-      params.push(meta.plan_tier, meta.max_servers, meta.max_machines);
-    }
-    if (body.upgrades !== undefined) {
-      updates.push("upgrades_json = ?");
-      params.push(JSON.stringify(normalizeUpgrades(body.upgrades)));
-    }
-    if (body.custom_max_machines !== undefined) {
-      const val =
-        body.custom_max_machines === null || body.custom_max_machines === ""
-          ? null
-          : Number.isInteger(Number(body.custom_max_machines))
-            ? Number(body.custom_max_machines)
-            : row.custom_max_machines;
-      updates.push("custom_max_machines = ?");
-      params.push(val);
     }
     if (body.expires_at !== undefined) {
       updates.push("expires_at = ?");
@@ -259,15 +329,109 @@ export function createLicenseAdminRouter({
       params.push(body.notes !== null ? String(body.notes) : null);
     }
 
+    const shouldMigrate =
+      body.plan_tier !== undefined ||
+      body.extra_servers !== undefined ||
+      body.custom_max_servers !== undefined ||
+      body.custom_max_machines !== undefined;
+
+    if (!shouldMigrate && body.upgrades !== undefined) {
+      updates.push("upgrades_json = ?");
+      params.push(JSON.stringify(normalizeUpgrades(body.upgrades)));
+    }
+
     if (updates.length > 0) {
       updates.push("updated_at = ?");
       params.push(new Date().toISOString(), row.id);
       db.prepare(`UPDATE licenses SET ${updates.join(", ")} WHERE id = ?;`).run(...params);
-      logEvent(row.id, "license_updated", "admin", { fields: Object.keys(body) });
+      if (!shouldMigrate) {
+        logEvent(row.id, "license_updated", "admin", { fields: Object.keys(body) });
+      }
     }
 
-    const updated = findLicenseByKey(row.license_key);
-    return res.json({ ok: true, license: { ...updated, devices: listActiveDevices(updated.id) } });
+    let migration = null;
+    if (shouldMigrate) {
+      try {
+        const resMig = migrateLicensePlan(row.license_key, {
+          targetPlanTier: body.plan_tier,
+          keepKey: Boolean(body.keep_key),
+          extraServers: body.extra_servers,
+          customMaxServers: body.custom_max_servers,
+          customMaxMachines: body.custom_max_machines,
+          upgrades: body.upgrades,
+          mergePlanUpgrades: Boolean(body.merge_plan_upgrades),
+          actor: "admin",
+        });
+        migration = resMig.migration;
+      } catch (err) {
+        return res.status(err.statusCode || 400).json({ error: err.code || "migration_error", message: err.message });
+      }
+    }
+
+    const updated = findLicenseByKey(migration?.new_key || row.license_key);
+    let notifications = null;
+    if (body.notify_email === true || body.notify_whatsapp === true) {
+      const eventType = migration?.plan_changed || migration?.key_rotated
+        ? "plan_migrated"
+        : body.extra_servers !== undefined && Number(body.extra_servers) > Number(row.extra_servers || 0)
+          ? "extra_servers_added"
+          : "upgrade_added";
+      notifications = await dispatchLicenseNotifications(
+        { ...updated, _deliveryEventType: eventType },
+        {
+          sendEmail: body.notify_email === true,
+          sendWhatsApp: body.notify_whatsapp === true,
+          eventType,
+        },
+      );
+    }
+
+    return res.json({
+      ok: true,
+      license: { ...updated, devices: listActiveDevices(updated.id) },
+      migration,
+      notifications,
+    });
+  });
+
+  router.post("/admin/licenses/:key/migrate", requireAdmin, async (req, res) => {
+    const body = req.body || {};
+    let migResult;
+    try {
+      migResult = migrateLicensePlan(req.params.key, {
+        targetPlanTier: body.target_plan_tier ?? body.plan_tier,
+        keepKey: Boolean(body.keep_key),
+        extraServers: body.extra_servers,
+        customMaxServers: body.custom_max_servers,
+        customMaxMachines: body.custom_max_machines,
+        upgrades: body.upgrades,
+        mergePlanUpgrades: Boolean(body.merge_plan_upgrades),
+        notes: body.notes,
+        actor: "admin",
+      });
+    } catch (err) {
+      return res.status(err.statusCode || 400).json({ error: err.code || "migration_error", message: err.message });
+    }
+
+    let notifications = null;
+    if (body.notify_email === true || body.notify_whatsapp === true) {
+      const eventType = migResult.migration.plan_changed || migResult.migration.key_rotated ? "plan_migrated" : "extra_servers_added";
+      notifications = await dispatchLicenseNotifications(
+        { ...migResult.license, _deliveryEventType: eventType },
+        {
+          sendEmail: body.notify_email === true,
+          sendWhatsApp: body.notify_whatsapp === true,
+          eventType,
+        },
+      );
+    }
+
+    return res.json({
+      ok: true,
+      license: { ...migResult.license, devices: listActiveDevices(migResult.license.id) },
+      migration: migResult.migration,
+      notifications,
+    });
   });
 
   router.post("/admin/licenses/:key/send-notifications", requireAdmin, async (req, res) => {
@@ -350,8 +514,9 @@ export function createLicenseAdminRouter({
 
   router.post("/admin/notifications/preview-email", requireAdmin, (req, res) => {
     const body = req.body || {};
-    const planTier = PLAN_MATRIX[body.plan_tier] ? body.plan_tier : "individual";
-    const meta = PLAN_MATRIX[planTier];
+    const catalog = typeof getPlanCatalog === "function" ? getPlanCatalog() : PLAN_MATRIX;
+    const planTier = catalog[body.plan_tier] ? body.plan_tier : "individual";
+    const meta = catalog[planTier] || PLAN_MATRIX.individual;
     const pubCfg = emailDispatcher.getPublicConfig();
     const eventType = String(body.event_type || "license_issued");
     const payload = buildLicenseEmailPayload({
@@ -359,8 +524,11 @@ export function createLicenseAdminRouter({
         customer_name: String(body.customer_name || "Cliente Exemplo"),
         customer_email: String(body.customer_email || "cliente@exemplo.invalid"),
         plan_tier: planTier,
+        plan_label: meta.nome_exibicao,
         license_key: String(body.license_key || `CRIA-${meta.prefix}-PREV-0000-1234`),
         max_servers: meta.max_servers,
+        base_max_servers: meta.max_servers,
+        extra_servers: Number(body.extra_servers || 0),
         max_machines: meta.max_machines,
         upgrades: normalizeUpgrades(body.upgrades || []),
         delivery_token: body.delivery_token || "preview-token-demo",

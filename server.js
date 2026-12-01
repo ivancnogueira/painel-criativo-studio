@@ -57,6 +57,7 @@ export function createPainelApp(options = {}) {
   const metaRelayRouter = createMetaWebhookRelayRouter({
     db: licenseHub.db,
     requireAdmin: licenseHub.requireAdmin,
+    findLicenseByKey: licenseHub.findLicenseByKey,
   });
 
   app.use("/api", licenseHub.router);
@@ -81,10 +82,12 @@ export function createPainelApp(options = {}) {
         customer_name: lic.customer_name || "",
         customer_email: lic.customer_email,
         plan_tier: lic.plan_tier,
-        plan_name: planMeta.nome_exibicao,
+        plan_name: lic.plan_label || planMeta.nome_exibicao,
         status: lic.status,
-        max_servers: lic.max_servers,
-        max_machines: lic.custom_max_machines ?? lic.max_machines,
+        max_servers: lic.effective_max_servers ?? lic.max_servers,
+        base_max_servers: lic.base_max_servers ?? lic.max_servers,
+        extra_servers: lic.extra_servers ?? 0,
+        max_machines: lic.effective_max_machines ?? lic.custom_max_machines ?? lic.max_machines,
         active_machines: devices.length,
         upgrades: lic.upgrades,
         expires_at: lic.expires_at,

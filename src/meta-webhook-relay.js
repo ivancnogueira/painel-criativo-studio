@@ -211,7 +211,7 @@ function summarizeMetaPayload(rawBody) {
  *   ao Daemon local via SSE (sem buffering Nginx) ou pull autenticado por licença ativa.
  * - Expõe canais gerados e logs em tempo real para administradores do Painel.
  */
-export function createMetaWebhookRelayRouter({ db, requireAdmin } = {}) {
+export function createMetaWebhookRelayRouter({ db, requireAdmin, findLicenseByKey } = {}) {
   if (!db) {
     throw new Error("createMetaWebhookRelayRouter requer instância 'db'.");
   }
@@ -385,9 +385,18 @@ export function createMetaWebhookRelayRouter({ db, requireAdmin } = {}) {
       return res.status(400).json({ ok: false, error: "license_key_required" });
     }
 
-    const license = db
-      .prepare("SELECT id, status FROM licenses WHERE upper(license_key) = upper(?) LIMIT 1;")
-      .get(licenseKey);
+    let license =
+      typeof findLicenseByKey === "function"
+        ? findLicenseByKey(licenseKey)
+        : db.prepare("SELECT id, status FROM licenses WHERE upper(license_key) = upper(?) LIMIT 1;").get(licenseKey);
+    if (!license) {
+      const aliasRow = db
+        .prepare("SELECT license_id FROM license_key_aliases WHERE upper(old_key) = upper(?) LIMIT 1;")
+        .get(licenseKey);
+      if (aliasRow?.license_id) {
+        license = db.prepare("SELECT id, status FROM licenses WHERE id = ? LIMIT 1;").get(aliasRow.license_id);
+      }
+    }
     if (!license) {
       return res.status(404).json({ ok: false, error: "license_not_found" });
     }

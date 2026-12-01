@@ -11,6 +11,7 @@ const OPTIONAL_VIEW_MODULES = [
   `/js/activity-rail.js${BUILD_QS}`,
   `/js/views-dashboard.js${BUILD_QS}`,
   `/js/views-licenses.js${BUILD_QS}`,
+  `/js/views-plans.js${BUILD_QS}`,
   `/js/views-webhooks.js${BUILD_QS}`,
   `/js/views-messaging.js${BUILD_QS}`,
   `/js/views-releases.js${BUILD_QS}`,

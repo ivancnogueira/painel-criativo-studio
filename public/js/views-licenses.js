@@ -27,11 +27,62 @@ const ICON_EYE = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" st
 const ICON_EDIT = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>`;
 const ICON_TRASH = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>`;
 
-const PLAN_LABELS = {
-  individual: "Individual",
-  agencia_10: "Agência 10",
-  agencia_ilimitada: "Agência Ilimitada",
-};
+const FALLBACK_PLANS = [
+  { slug: "individual", plan_tier: "individual", nome_exibicao: "Individual", prefix: "IND", max_servers: 2, max_machines: 2 },
+  { slug: "agencia_10", plan_tier: "agencia_10", nome_exibicao: "Agência 10", prefix: "AG10", max_servers: 10, max_machines: 3 },
+  { slug: "agencia_ilimitada", plan_tier: "agencia_ilimitada", nome_exibicao: "Agência Ilimitada", prefix: "AGIL", max_servers: -1, max_machines: 5 },
+];
+
+function getPlansList() {
+  const list = store.get().plans;
+  return Array.isArray(list) && list.length > 0 ? list : FALLBACK_PLANS;
+}
+
+function getPlanMeta(slug) {
+  const key = String(slug || "").trim().toLowerCase();
+  const map = store.get().plansMap || {};
+  return map[key] || FALLBACK_PLANS.find((p) => p.slug === key) || null;
+}
+
+function getPlanLabel(licOrSlug) {
+  if (licOrSlug && typeof licOrSlug === "object") {
+    const meta = getPlanMeta(licOrSlug.plan_tier);
+    return meta?.nome_exibicao || licOrSlug.plan_label || licOrSlug.plan_tier || "-";
+  }
+  const meta = getPlanMeta(licOrSlug);
+  return meta?.nome_exibicao || String(licOrSlug || "-");
+}
+
+function computeEffectiveServersPreview(planTier, extraServers = 0, customMaxServers = null) {
+  const customStr = customMaxServers === null || customMaxServers === undefined ? "" : String(customMaxServers).trim();
+  if (customStr !== "") {
+    const parsed = Number.parseInt(customStr, 10);
+    if (Number.isInteger(parsed) && (parsed === -1 || parsed >= 1)) return parsed;
+  }
+  const meta = getPlanMeta(planTier);
+  const base = Number(meta?.max_servers ?? 2);
+  if (base < 0) return -1;
+  return base + Math.max(0, Number.parseInt(extraServers || 0, 10) || 0);
+}
+
+function formatServersTotalLabel(effectiveServers) {
+  return Number(effectiveServers) < 0 ? "Ilimitado" : `${effectiveServers} ${Number(effectiveServers) === 1 ? "servidor" : "servidores"}`;
+}
+
+function renderPlanOptionsHtml(selectedSlug, { withMeta = false } = {}) {
+  const list = getPlansList();
+  const target = String(selectedSlug || "").trim().toLowerCase();
+  const opts = list.map((p) => {
+    const slug = p.slug || p.plan_tier;
+    const srvTxt = Number(p.max_servers) < 0 ? "∞ servidores" : `${p.max_servers} servidores`;
+    const label = withMeta ? `${p.nome_exibicao} (${srvTxt} · ${p.max_machines} PCs)` : p.nome_exibicao;
+    return `<option value="${escapeHtml(slug)}" ${slug === target ? "selected" : ""}>${escapeHtml(label)}</option>`;
+  });
+  if (target && !list.some((p) => (p.slug || p.plan_tier) === target)) {
+    opts.push(`<option value="${escapeHtml(target)}" selected>${escapeHtml(getPlanLabel(target))}</option>`);
+  }
+  return opts.join("");
+}
 
 function licenseStatusPill(status) {
   const map = {
@@ -65,14 +116,33 @@ function openCreateLicenseModal(onCreated) {
         </div>
         <div class="grid-3">
           <label class="field"><span>Plano</span>
-            <select id="lic-plan">
-              <option value="individual">Individual (2 servidores · 2 PCs)</option>
-              <option value="agencia_10">Agência 10 (10 servidores · 3 PCs)</option>
-              <option value="agencia_ilimitada">Agência Ilimitada (∞ servidores · 5 PCs)</option>
-            </select>
+            <select id="lic-plan">${renderPlanOptionsHtml("individual", { withMeta: true })}</select>
           </label>
           <label class="field"><span>Limite Customizado PCs</span><input type="number" id="lic-max-machines" min="1" placeholder="Padrão" /></label>
           <label class="field"><span>Validade (opcional)</span><input type="date" id="lic-expires" /></label>
+        </div>
+        <div class="vault-item">
+          <div style="width:100%;" class="form-stack">
+            <div class="row-between">
+              <strong>Servidores / Marcas</strong>
+              <span class="pill pill-info" id="lic-effective-servers-badge">Total efetivo: 2 servidores</span>
+            </div>
+            <div class="grid-2">
+              <div class="field">
+                <span>Servidores extras (+N)</span>
+                <div class="btn-row" style="flex-wrap:nowrap;">
+                  <input type="number" id="lic-extra-servers" min="0" value="0" />
+                  <button type="button" class="btn btn-secondary btn-sm" data-lic-add-srv="1">+1</button>
+                  <button type="button" class="btn btn-secondary btn-sm" data-lic-add-srv="2">+2</button>
+                  <button type="button" class="btn btn-secondary btn-sm" data-lic-add-srv="3">+3</button>
+                </div>
+              </div>
+              <label class="field">
+                <span>Teto customizado (-1 = ilimitado)</span>
+                <input type="number" id="lic-custom-max-servers" min="-1" placeholder="Padrão do plano + extras" />
+              </label>
+            </div>
+          </div>
         </div>
         <div class="grid-3">
           <label class="field"><span>Valor & Moeda</span>
@@ -99,6 +169,26 @@ function openCreateLicenseModal(onCreated) {
         </div>
       </form>`,
     onMount: (root) => {
+      const planEl = root.querySelector("#lic-plan");
+      const extraEl = root.querySelector("#lic-extra-servers");
+      const customSrvEl = root.querySelector("#lic-custom-max-servers");
+      const badgeEl = root.querySelector("#lic-effective-servers-badge");
+      const syncServersBadge = () => {
+        const eff = computeEffectiveServersPreview(planEl?.value, extraEl?.value, customSrvEl?.value);
+        if (badgeEl) badgeEl.textContent = `Total efetivo: ${formatServersTotalLabel(eff)}`;
+      };
+      planEl?.addEventListener("change", syncServersBadge);
+      extraEl?.addEventListener("input", syncServersBadge);
+      customSrvEl?.addEventListener("input", syncServersBadge);
+      root.querySelectorAll("[data-lic-add-srv]").forEach((b) => {
+        b.addEventListener("click", () => {
+          const delta = Number.parseInt(b.getAttribute("data-lic-add-srv") || "0", 10) || 0;
+          if (extraEl) extraEl.value = String(Math.max(0, (Number.parseInt(extraEl.value || "0", 10) || 0) + delta));
+          syncServersBadge();
+        });
+      });
+      syncServersBadge();
+
       root.querySelector("#lic-email")?.focus();
       root.querySelector("#btn-cancel-create-lic")?.addEventListener("click", closeModal);
       root.querySelector("#lic-create-form")?.addEventListener("submit", async (e) => {
@@ -109,6 +199,7 @@ function openCreateLicenseModal(onCreated) {
         if (root.querySelector("#lic-upg-bonus")?.checked) upgrades.push("bonus");
         if (root.querySelector("#lic-upg-video")?.checked) upgrades.push("video");
         const maxM = root.querySelector("#lic-max-machines").value.trim();
+        const customSrvRaw = customSrvEl?.value.trim() || "";
         const exp = root.querySelector("#lic-expires").value.trim();
         try {
           const res = await api("/api/admin/licenses", {
@@ -117,8 +208,10 @@ function openCreateLicenseModal(onCreated) {
               email: root.querySelector("#lic-email").value.trim(),
               customer_name: root.querySelector("#lic-name").value.trim(),
               customer_phone: root.querySelector("#lic-phone").value.trim(),
-              plan_tier: root.querySelector("#lic-plan").value,
+              plan_tier: planEl?.value || "individual",
               upgrades,
+              extra_servers: Math.max(0, Number.parseInt(extraEl?.value || "0", 10) || 0),
+              custom_max_servers: customSrvRaw !== "" ? Number.parseInt(customSrvRaw, 10) : null,
               custom_max_machines: maxM ? Number(maxM) : null,
               expires_at: exp ? `${exp}T23:59:59.000Z` : null,
               amount_cents: Math.max(0, Math.round(Number(root.querySelector("#lic-amount").value || 0) * 100)),
@@ -160,14 +253,46 @@ function openQuickEditModal(lic, onSaved) {
         </div>
         <div class="grid-3">
           <label class="field"><span>Plano</span>
-            <select id="ed-plan">
-              <option value="individual" ${lic.plan_tier === "individual" ? "selected" : ""}>Individual</option>
-              <option value="agencia_10" ${lic.plan_tier === "agencia_10" ? "selected" : ""}>Agência 10</option>
-              <option value="agencia_ilimitada" ${lic.plan_tier === "agencia_ilimitada" ? "selected" : ""}>Agência Ilimitada</option>
-            </select>
+            <select id="ed-plan">${renderPlanOptionsHtml(lic.plan_tier, { withMeta: true })}</select>
           </label>
           <label class="field"><span>Limite Custom PCs</span><input type="number" id="ed-max-machines" min="1" value="${escapeHtml(lic.custom_max_machines ?? "")}" placeholder="Padrão" /></label>
           <label class="field"><span>Validade</span><input type="date" id="ed-expires" value="${escapeHtml(expDate)}" /></label>
+        </div>
+        <div class="vault-item" id="ed-rotation-preview" style="display:none;">
+          <div style="width:100%;" class="form-stack">
+            <div class="row-between">
+              <strong>Rotação de Chave na Migração</strong>
+              <span class="mono" id="ed-rotation-arrows"></span>
+            </div>
+            <p class="muted" style="margin:0;font-size:12.5px;">A chave anterior permanecerá aceita como alias transparente em ativações e heartbeats.</p>
+            <label class="check-pill" style="width:fit-content;">
+              <input type="checkbox" id="ed-keep-key" />
+              <span>Manter chave atual (não rotacionar)</span>
+            </label>
+          </div>
+        </div>
+        <div class="vault-item">
+          <div style="width:100%;" class="form-stack">
+            <div class="row-between">
+              <strong>Servidores / Marcas</strong>
+              <span class="pill pill-info" id="ed-effective-servers-badge">Total efetivo: -</span>
+            </div>
+            <div class="grid-2">
+              <div class="field">
+                <span>Servidores extras (+N)</span>
+                <div class="btn-row" style="flex-wrap:nowrap;">
+                  <input type="number" id="ed-extra-servers" min="0" value="${escapeHtml(lic.extra_servers ?? 0)}" />
+                  <button type="button" class="btn btn-secondary btn-sm" data-ed-add-srv="1">+1</button>
+                  <button type="button" class="btn btn-secondary btn-sm" data-ed-add-srv="2">+2</button>
+                  <button type="button" class="btn btn-secondary btn-sm" data-ed-add-srv="3">+3</button>
+                </div>
+              </div>
+              <label class="field">
+                <span>Teto customizado (-1 = ilimitado)</span>
+                <input type="number" id="ed-custom-max-servers" min="-1" value="${escapeHtml(lic.custom_max_servers ?? "")}" placeholder="Padrão do plano + extras" />
+              </label>
+            </div>
+          </div>
         </div>
         <div class="grid-3">
           <label class="field"><span>Valor (R$)</span><input type="number" id="ed-amount" step="0.01" min="0" value="${escapeHtml(amountReais)}" /></label>
@@ -190,6 +315,8 @@ function openQuickEditModal(lic, onSaved) {
         <div class="check-row">
           <label class="check-pill"><input type="checkbox" id="ed-upg-bonus" ${upg.includes("bonus") ? "checked" : ""} /> Pack Bônus</label>
           <label class="check-pill"><input type="checkbox" id="ed-upg-video" ${upg.includes("video") ? "checked" : ""} /> Vídeo Remotion</label>
+          <label class="check-pill"><input type="checkbox" id="ed-notify-email" /> Notificar cliente por E-mail</label>
+          <label class="check-pill"><input type="checkbox" id="ed-notify-whatsapp" /> Notificar por WhatsApp</label>
         </div>
         <label class="field"><span>Notas Internas</span><input type="text" id="ed-notes" value="${escapeHtml(lic.notes || "")}" placeholder="Observações..." /></label>
         <div class="btn-row" style="justify-content:flex-end;">
@@ -198,6 +325,39 @@ function openQuickEditModal(lic, onSaved) {
         </div>
       </form>`,
     onMount: (root) => {
+      const planEl = root.querySelector("#ed-plan");
+      const extraEl = root.querySelector("#ed-extra-servers");
+      const customSrvEl = root.querySelector("#ed-custom-max-servers");
+      const badgeEl = root.querySelector("#ed-effective-servers-badge");
+      const rotBox = root.querySelector("#ed-rotation-preview");
+      const rotArrows = root.querySelector("#ed-rotation-arrows");
+
+      const syncEditPreview = () => {
+        const chosenPlan = planEl?.value || lic.plan_tier;
+        const eff = computeEffectiveServersPreview(chosenPlan, extraEl?.value, customSrvEl?.value);
+        if (badgeEl) badgeEl.textContent = `Total efetivo: ${formatServersTotalLabel(eff)}`;
+        if (rotBox && rotArrows) {
+          const changed = chosenPlan !== lic.plan_tier;
+          rotBox.style.display = changed ? "" : "none";
+          if (changed) {
+            const prefix = getPlanMeta(chosenPlan)?.prefix || "CRIA";
+            rotArrows.textContent = `${lic.license_key} → CRIA-${prefix}-••••`;
+          }
+        }
+      };
+
+      planEl?.addEventListener("change", syncEditPreview);
+      extraEl?.addEventListener("input", syncEditPreview);
+      customSrvEl?.addEventListener("input", syncEditPreview);
+      root.querySelectorAll("[data-ed-add-srv]").forEach((b) => {
+        b.addEventListener("click", () => {
+          const delta = Number.parseInt(b.getAttribute("data-ed-add-srv") || "0", 10) || 0;
+          if (extraEl) extraEl.value = String(Math.max(0, (Number.parseInt(extraEl.value || "0", 10) || 0) + delta));
+          syncEditPreview();
+        });
+      });
+      syncEditPreview();
+
       root.querySelector("#btn-cancel-edit-lic")?.addEventListener("click", closeModal);
       root.querySelector("#edit-license-form")?.addEventListener("submit", async (e) => {
         e.preventDefault();
@@ -207,26 +367,36 @@ function openQuickEditModal(lic, onSaved) {
         if (root.querySelector("#ed-upg-bonus")?.checked) upgrades.push("bonus");
         if (root.querySelector("#ed-upg-video")?.checked) upgrades.push("video");
         const maxM = root.querySelector("#ed-max-machines").value.trim();
+        const customSrvRaw = customSrvEl?.value.trim() || "";
         const expVal = root.querySelector("#ed-expires").value.trim();
         try {
-          await api(`/api/admin/licenses/${encodeURIComponent(lic.license_key)}`, {
+          const res = await api(`/api/admin/licenses/${encodeURIComponent(lic.license_key)}`, {
             method: "PATCH",
             body: JSON.stringify({
               customer_name: root.querySelector("#ed-name").value.trim(),
               customer_phone: root.querySelector("#ed-phone").value.trim(),
-              plan_tier: root.querySelector("#ed-plan").value,
+              plan_tier: planEl?.value || lic.plan_tier,
               upgrades,
+              extra_servers: Math.max(0, Number.parseInt(extraEl?.value || "0", 10) || 0),
+              custom_max_servers: customSrvRaw !== "" ? Number.parseInt(customSrvRaw, 10) : null,
               custom_max_machines: maxM ? Number(maxM) : null,
               expires_at: expVal ? `${expVal}T23:59:59.000Z` : null,
               amount_cents: Math.max(0, Math.round(Number(root.querySelector("#ed-amount").value || 0) * 100)),
               currency: root.querySelector("#ed-currency").value,
               payment_method: root.querySelector("#ed-payment").value,
               notes: root.querySelector("#ed-notes").value.trim() || null,
+              keep_key: Boolean(root.querySelector("#ed-keep-key")?.checked),
+              notify_email: Boolean(root.querySelector("#ed-notify-email")?.checked),
+              notify_whatsapp: Boolean(root.querySelector("#ed-notify-whatsapp")?.checked),
             }),
           });
           closeModal();
-          showToast("Licença atualizada!", "success");
-          await refreshDashboardData(["licenses", "analytics", "overview"]);
+          if (res?.migration?.key_rotated) {
+            showToast(`Licença migrada! Nova chave: ${res.migration.new_key}`, "success");
+          } else {
+            showToast("Licença atualizada!", "success");
+          }
+          await refreshDashboardData(["licenses", "plans", "analytics", "overview"]);
           if (typeof onSaved === "function") await onSaved();
         } catch (err) {
           showToast(`Erro ao atualizar licença: ${err.message}`, "error");
@@ -266,19 +436,31 @@ async function openLicenseDetailsDrawer(licenseKey, onChanged) {
     const devices = res.devices || [];
     const transactions = res.transactions || [];
     const notifications = res.notifications || [];
-    const cap = Number(lic.custom_max_machines ?? lic.max_machines ?? 2) || 2;
+    const aliases = Array.isArray(res.aliases) ? res.aliases : [];
+    const limits = res.limits || {};
+    const cap = Number(limits.effective_max_machines ?? lic.custom_max_machines ?? lic.max_machines ?? 2) || 2;
+    const effSrv = Number(limits.effective_max_servers ?? lic.effective_max_servers ?? lic.max_servers ?? 2);
+    const extraSrv = Number(limits.extra_servers ?? lic.extra_servers ?? 0);
+    const srvDetail = limits.custom_max_servers !== null && limits.custom_max_servers !== undefined
+      ? `${formatServersTotalLabel(effSrv)} (customizado)`
+      : effSrv < 0
+        ? "Ilimitado"
+        : extraSrv > 0
+          ? `${effSrv} (${limits.base_max_servers ?? lic.max_servers} + ${extraSrv} extras)`
+          : `${effSrv}`;
     const upg = Array.isArray(lic.upgrades) && lic.upgrades.length ? lic.upgrades.join(", ").toUpperCase() : "Nenhum";
 
     openDrawer({
       title: lic.customer_name || lic.customer_email,
-      subtitle: `${lic.license_key} · ${PLAN_LABELS[lic.plan_tier] || lic.plan_tier}`,
+      subtitle: `${lic.license_key} · ${getPlanLabel(lic)}`,
       bodyHtml: `
         <div class="form-stack">
           <div class="inspector-meta-grid">
             <div class="inspector-meta-item"><div class="inspector-meta-label">Status</div><div class="inspector-meta-val">${licenseStatusPill(lic.status)}</div></div>
             <div class="inspector-meta-item"><div class="inspector-meta-label">E-mail</div><div class="inspector-meta-val wrap-anywhere">${escapeHtml(lic.customer_email)}</div></div>
-            <div class="inspector-meta-item"><div class="inspector-meta-label">Valor / Origem</div><div class="inspector-meta-val tabular-nums">${escapeHtml(formatMoney(lic.amount_cents || 0, lic.currency || "BRL"))} · ${escapeHtml(lic.source_provider || "manual")}</div></div>
+            <div class="inspector-meta-item"><div class="inspector-meta-label">Servidores / Marcas</div><div class="inspector-meta-val tabular-nums">${escapeHtml(srvDetail)}</div></div>
             <div class="inspector-meta-item"><div class="inspector-meta-label">Upgrades / PCs</div><div class="inspector-meta-val tabular-nums">${escapeHtml(upg)} · ${devices.length}/${cap}</div></div>
+            <div class="inspector-meta-item"><div class="inspector-meta-label">Valor / Origem</div><div class="inspector-meta-val tabular-nums">${escapeHtml(formatMoney(lic.amount_cents || 0, lic.currency || "BRL"))} · ${escapeHtml(lic.source_provider || "manual")}</div></div>
           </div>
 
           <div class="btn-row">
@@ -342,6 +524,27 @@ async function openLicenseDetailsDrawer(licenseKey, onChanged) {
                       (t) => `<div class="vault-item mb-8">
                         <div><strong>${escapeHtml(t.grant_type.toUpperCase())} · ${escapeHtml(t.provider)}</strong><div class="muted tabular-nums">${escapeHtml(t.transaction_id)}</div></div>
                         <span class="pill ${t.status === "active" ? "pill-active" : "pill-revoked"}">${escapeHtml(t.status)}</span>
+                      </div>`,
+                    )
+                    .join("")
+            }
+          </div>
+
+          <hr class="divider" style="margin:6px 0;" />
+
+          <div>
+            <strong style="display:block;margin-bottom:8px;">Chaves anteriores (aliases) (${aliases.length})</strong>
+            ${
+              aliases.length === 0
+                ? `<div class="muted">Nenhuma chave anterior.</div>`
+                : aliases
+                    .map(
+                      (a) => `<div class="vault-item mb-8">
+                        <div>
+                          <div class="mono" style="font-size:12.5px;">${escapeHtml(a.old_key)} → ${escapeHtml(a.new_key)}</div>
+                          <div class="muted" style="font-size:12px;">${escapeHtml(getPlanLabel(a.from_plan || "-"))} → ${escapeHtml(getPlanLabel(a.to_plan || "-"))} · ${escapeHtml(a.actor || "admin")}</div>
+                        </div>
+                        <span class="muted tabular-nums" style="font-size:12px;">${escapeHtml(formatDateTime(a.migrated_at))}</span>
                       </div>`,
                     )
                     .join("")
@@ -465,6 +668,9 @@ async function openLicenseDetailsDrawer(licenseKey, onChanged) {
 
 registerView("licenses", {
   async render(root, ctx) {
+    if (!Array.isArray(store.get().plans) || store.get().plans.length === 0) {
+      await refreshDashboardData("plans");
+    }
     let filterQ = String(ctx.params?.query || "").trim();
     let filterStatus = "";
     let filterPlan = "";
@@ -497,9 +703,7 @@ registerView("licenses", {
               </select>
               <select id="lic-filter-plan" class="filter-select">
                 <option value="">Todos os planos</option>
-                <option value="individual">Individual</option>
-                <option value="agencia_10">Agência 10</option>
-                <option value="agencia_ilimitada">Agência Ilimitada</option>
+                ${renderPlanOptionsHtml("")}
               </select>
             </div>
           </div>
@@ -543,7 +747,9 @@ registerView("licenses", {
       tbody.innerHTML = list
         .map((lic) => {
           const used = Array.isArray(lic.devices) ? lic.devices.length : 0;
-          const cap = Number(lic.custom_max_machines ?? lic.max_machines ?? 2) || 2;
+          const cap = Number(lic.effective_max_machines ?? lic.custom_max_machines ?? lic.max_machines ?? 2) || 2;
+          const effSrv = Number(lic.effective_max_servers ?? lic.max_servers ?? 2);
+          const srvShort = effSrv < 0 ? "∞ srv" : `${effSrv} srv`;
           const upg = Array.isArray(lic.upgrades) && lic.upgrades.length ? lic.upgrades.join(", ").toUpperCase() : "—";
           const keyEsc = escapeHtml(lic.license_key);
           return `
@@ -556,7 +762,7 @@ registerView("licenses", {
                 <span class="license-key-code">${keyEsc}</span>
               </td>
               <td>
-                <div>${escapeHtml(PLAN_LABELS[lic.plan_tier] || lic.plan_tier)}</div>
+                <div>${escapeHtml(getPlanLabel(lic))} <span class="muted tabular-nums" style="font-size:12px;">(${escapeHtml(srvShort)})</span></div>
                 <div class="muted tabular-nums">${escapeHtml(formatMoney(lic.amount_cents || 0, lic.currency || "BRL"))} · ${escapeHtml(upg)}</div>
               </td>
               <td class="tabular-nums">${used} / ${cap} PCs</td>

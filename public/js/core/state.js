@@ -8,6 +8,8 @@ const initialState = {
   granularity: "auto",
   overview: null,
   analytics: null,
+  plans: [],
+  plansMap: {},
   licenses: [],
   integrations: [],
   platforms: [],
@@ -66,6 +68,21 @@ export async function refreshDashboardData(scopes = ["all"]) {
     const qs = `range=${encodeURIComponent(range)}&include_simulated=${Boolean(includeSimulated)}&granularity=${encodeURIComponent(granularity)}`;
     tasks.push(api(`/api/admin/analytics/sales?${qs}`));
     assigners.push((res) => ({ analytics: res }));
+  }
+
+  if (loadAll || scopeSet.has("plans") || scopeSet.has("licenses") || scopeSet.has("webhooks")) {
+    tasks.push(api("/api/admin/plans"));
+    assigners.push((res) => {
+      const plansList = Array.isArray(res.plansList)
+        ? res.plansList
+        : Object.values(res.plans || {});
+      const plansMap = {};
+      for (const p of plansList) {
+        const key = String(p.slug || p.plan_tier || "").trim().toLowerCase();
+        if (key) plansMap[key] = p;
+      }
+      return { plans: plansList, plansMap };
+    });
   }
 
   if (loadAll || scopeSet.has("licenses")) {

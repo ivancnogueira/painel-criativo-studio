@@ -16,7 +16,8 @@ export function normalizePhoneNumber(rawPhone) {
   return digits;
 }
 
-function getPlanDisplayName(planTier) {
+function getPlanDisplayName(planTier, license = null) {
+  if (license?.plan_label) return String(license.plan_label);
   const map = {
     individual: "Licença Individual",
     agencia_10: "Licença Agência 10",
@@ -121,7 +122,9 @@ export function createWhatsAppDispatcher({ vault, logNotification, fetchImpl = g
     }
 
     const firstName = String(license.customer_name || "").trim().split(/\s+/)[0] || "criador(a)";
-    const planLabel = getPlanDisplayName(license.plan_tier);
+    const planLabel = getPlanDisplayName(license.plan_tier, license);
+    const maxServersVal = license.effective_max_servers ?? license.max_servers;
+    const serversLabel = maxServersVal < 0 ? "servidores ilimitados" : `${maxServersVal} servidor(es)`;
     const painelUrl = String(process.env.PAINEL_PUBLIC_URL || "https://painel.criativoaistudio.com.br").replace(/\/+$/, "");
     const deliveryLink = license.delivery_token ? `${painelUrl}/entrega/${license.delivery_token}` : "";
 
@@ -149,15 +152,19 @@ export function createWhatsAppDispatcher({ vault, logNotification, fetchImpl = g
       };
     } else {
       const baseText =
-        eventType === "upgrade_added"
-          ? `Olá, *${firstName}*! Um novo upgrade foi adicionado à sua licença *${license.license_key}* (${planLabel}).`
-          : eventType === "subscription_renewed"
-            ? `Olá, *${firstName}*! Sua assinatura do *CriativoOS* (${license.license_key}) foi renovada.`
-            : String(cfg.messageTemplate || DEFAULT_WHATSAPP_TEMPLATE)
-                .replaceAll("{{1}}", firstName)
-                .replaceAll("{{2}}", String(license.customer_email || ""))
-                .replaceAll("{{3}}", String(license.license_key || ""))
-                .replaceAll("{{4}}", planLabel);
+        eventType === "plan_migrated"
+          ? `Olá, *${firstName}*! Seu plano *CriativoOS* foi atualizado para *${planLabel}* (${serversLabel}). Chave atual: *${license.license_key}*.`
+          : eventType === "extra_servers_added"
+            ? `Olá, *${firstName}*! Servidores extras liberados na sua licença *${license.license_key}* (*${planLabel}* · agora com *${serversLabel}*).`
+            : eventType === "upgrade_added"
+              ? `Olá, *${firstName}*! Um novo upgrade foi adicionado à sua licença *${license.license_key}* (${planLabel}).`
+              : eventType === "subscription_renewed"
+                ? `Olá, *${firstName}*! Sua assinatura do *CriativoOS* (${license.license_key}) foi renovada.`
+                : String(cfg.messageTemplate || DEFAULT_WHATSAPP_TEMPLATE)
+                    .replaceAll("{{1}}", firstName)
+                    .replaceAll("{{2}}", String(license.customer_email || ""))
+                    .replaceAll("{{3}}", String(license.license_key || ""))
+                    .replaceAll("{{4}}", planLabel);
       const bodyText = deliveryLink ? `${baseText}\n\nPortal de entrega: ${deliveryLink}` : baseText;
       payload = {
         messaging_product: "whatsapp",

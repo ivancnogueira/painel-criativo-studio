@@ -118,6 +118,7 @@ export function resolveRuleForExtraction(integration, rules = [], extracted = {}
       addUpgrades: Array.isArray(integration.fixedUpgrades)
         ? integration.fixedUpgrades
         : parseJsonSafe(integration.fixed_upgrades_json, []),
+      extraServersDelta: 0,
       durationDays: integration.fixed_duration_days ? Number(integration.fixed_duration_days) : null,
       defaultAmountCents: 0,
       currency: "BRL",
@@ -139,6 +140,7 @@ export function resolveRuleForExtraction(integration, rules = [], extracted = {}
         ruleAction: exactProd.rule_action || "grant_plan",
         planTier: exactProd.plan_tier || "individual",
         addUpgrades: normalizeUpgradesList(parseJsonSafe(exactProd.add_upgrades_json, exactProd.addUpgrades || [])),
+        extraServersDelta: Number(exactProd.extra_servers_delta ?? exactProd.extraServersDelta ?? 0) || 0,
         durationDays: exactProd.duration_days ? Number(exactProd.duration_days) : null,
         defaultAmountCents: Number(exactProd.default_amount_cents || 0),
         currency: String(exactProd.currency || "BRL").toUpperCase(),
@@ -166,6 +168,7 @@ export function resolveRuleForExtraction(integration, rules = [], extracted = {}
         ruleAction: partialOffer.rule_action || "grant_plan",
         planTier: partialOffer.plan_tier || "individual",
         addUpgrades: normalizeUpgradesList(parseJsonSafe(partialOffer.add_upgrades_json, partialOffer.addUpgrades || [])),
+        extraServersDelta: Number(partialOffer.extra_servers_delta ?? partialOffer.extraServersDelta ?? 0) || 0,
         durationDays: partialOffer.duration_days ? Number(partialOffer.duration_days) : null,
         defaultAmountCents: Number(partialOffer.default_amount_cents || 0),
         currency: String(partialOffer.currency || "BRL").toUpperCase(),
@@ -187,6 +190,7 @@ export function createIntegrationsWebhooksRouter(hub) {
       .map((r) => ({
         ...r,
         addUpgrades: normalizeUpgradesList(parseJsonSafe(r.add_upgrades_json, [])),
+        extraServersDelta: Number(r.extra_servers_delta || 0),
       }));
   }
 
@@ -300,30 +304,35 @@ export function createIntegrationsWebhooksRouter(hub) {
   }
 
   function replaceIntegrationRules(integrationId, rawRules = []) {
-    hub.db.prepare(`DELETE FROM webhook_delivery_rules WHERE integration_id = ?;`).run(integrationId);
-    const nowIso = new Date().toISOString();
-    const stmt = hub.db.prepare(
-      `INSERT INTO webhook_delivery_rules (
-        id, integration_id, match_field, match_value, rule_action, plan_tier,
-        add_upgrades_json, duration_days, default_amount_cents, currency, label, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
-    );
+    const catalog = typeof hub.getPlanCatalog === "function" ? hub.getPlanCatalog() : {};
+    const parsedRows = [];
     for (const r of rawRules) {
       const matchValue = String(r?.matchValue ?? r?.match_value ?? "").trim();
       if (!matchValue) continue;
       const matchField = (r?.matchField ?? r?.match_field) === "offer_name" ? "offer_name" : "product_id";
-      const ruleAction = ["grant_plan", "add_upgrades_only", "create_new_license", "ignore"].includes(r?.ruleAction ?? r?.rule_action)
-        ? (r.ruleAction ?? r.rule_action)
+      const rawAction = r?.ruleAction ?? r?.rule_action;
+      const ruleAction = ["grant_plan", "add_upgrades_only", "add_extra_servers", "create_new_license", "ignore"].includes(rawAction)
+        ? rawAction
         : "grant_plan";
-      const planTier = String(r?.planTier ?? r?.plan_tier ?? "individual");
+      const planTier = String(r?.planTier ?? r?.plan_tier ?? "individual").trim().toLowerCase();
+      if ((ruleAction === "grant_plan" || ruleAction === "create_new_license") && Object.keys(catalog).length > 0 && !catalog[planTier]) {
+        const err = new Error(`Plano '${planTier}' não encontrado no catálogo.`);
+        err.statusCode = 400;
+        err.code = "invalid_plan";
+        throw err;
+      }
       const upgrades = normalizeUpgradesList(r?.addUpgrades ?? r?.add_upgrades ?? []);
+      const rawDelta = Number(r?.extraServersDelta ?? r?.extra_servers_delta ?? 0);
+      const extraServersDelta = ruleAction === "add_extra_servers"
+        ? Math.min(100, Math.max(1, Math.round(Number.isFinite(rawDelta) ? rawDelta : 1)))
+        : 0;
       const durationDays = Number.isInteger(Number(r?.durationDays ?? r?.duration_days)) && Number(r?.durationDays ?? r?.duration_days) > 0
         ? Number(r?.durationDays ?? r?.duration_days)
         : null;
       const defaultAmountCents = Math.max(0, Math.round(Number(r?.defaultAmountCents ?? r?.default_amount_cents ?? 0) || 0));
       const currency = String(r?.currency || "BRL").toUpperCase();
       const label = r?.label ? String(r.label).trim() : null;
-      stmt.run(
+      parsedRows.push([
         `whr_${crypto.randomBytes(8).toString("hex")}`,
         integrationId,
         matchField,
@@ -331,13 +340,24 @@ export function createIntegrationsWebhooksRouter(hub) {
         ruleAction,
         planTier,
         JSON.stringify(upgrades),
+        extraServersDelta,
         durationDays,
         defaultAmountCents,
         currency,
         label,
-        nowIso,
-        nowIso,
-      );
+      ]);
+    }
+
+    hub.db.prepare(`DELETE FROM webhook_delivery_rules WHERE integration_id = ?;`).run(integrationId);
+    const nowIso = new Date().toISOString();
+    const stmt = hub.db.prepare(
+      `INSERT INTO webhook_delivery_rules (
+        id, integration_id, match_field, match_value, rule_action, plan_tier,
+        add_upgrades_json, extra_servers_delta, duration_days, default_amount_cents, currency, label, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+    );
+    for (const rowVals of parsedRows) {
+      stmt.run(...rowVals, nowIso, nowIso);
     }
   }
 
@@ -432,10 +452,19 @@ export function createIntegrationsWebhooksRouter(hub) {
           currency: extracted.currency,
           paymentMethod: extracted.paymentMethod,
           rawPayload,
-          summaryExtra: { revocationScope: revoked?._revocationScope || null },
+          summaryExtra: {
+            revocationScope: revoked?._revocationScope || null,
+            revokedExtraServers: revoked?._revokedExtraServers ?? null,
+          },
         });
       }
-      return { ok: true, action, license_key: revoked?.license_key || null, revocationScope: revoked?._revocationScope || null };
+      return {
+        ok: true,
+        action,
+        license_key: revoked?.license_key || null,
+        revocationScope: revoked?._revocationScope || null,
+        revokedExtraServers: revoked?._revokedExtraServers ?? null,
+      };
     }
 
     if (extracted.eventAction === "ignore") {
@@ -525,6 +554,7 @@ export function createIntegrationsWebhooksRouter(hub) {
       customerPhone: extracted.buyerPhone,
       planTier: rule.planTier,
       addUpgrades: rule.addUpgrades,
+      extraServersDelta: rule.extraServersDelta || 0,
       durationDays: rule.durationDays,
       ruleAction: rule.ruleAction,
       provider: integration.platform,
@@ -547,7 +577,10 @@ export function createIntegrationsWebhooksRouter(hub) {
     });
 
     const deliveryKey = `${integration.id}:${txId}:${extracted.eventName || "approved"}`;
-    const appliedPlan = rule.ruleAction === "add_upgrades_only" ? lic.plan_tier : rule.planTier;
+    const appliedPlan =
+      rule.ruleAction === "add_upgrades_only" || rule.ruleAction === "add_extra_servers"
+        ? lic.plan_tier
+        : rule.planTier;
 
     if (forceDeliveryUpdateId) {
       hub.db
@@ -627,7 +660,11 @@ export function createIntegrationsWebhooksRouter(hub) {
     const slug = makeUniqueSlug(platform.id, name);
     const urlToken = generateUrlToken(28);
     const deliveryMode = body.deliveryMode === "direct" ? "direct" : "product_map";
-    const fixedPlanTier = String(body.fixedPlanTier || "individual");
+    const fixedPlanTier = String(body.fixedPlanTier || "individual").trim().toLowerCase();
+    const catalogCreate = typeof hub.getPlanCatalog === "function" ? hub.getPlanCatalog() : {};
+    if (Object.keys(catalogCreate).length > 0 && !catalogCreate[fixedPlanTier]) {
+      return res.status(400).json({ error: "invalid_plan", message: `Plano '${fixedPlanTier}' não encontrado no catálogo.` });
+    }
     const fixedUpgrades = normalizeUpgradesList(body.fixedUpgrades || []);
     const fixedDurationDays =
       Number.isInteger(Number(body.fixedDurationDays)) && Number(body.fixedDurationDays) > 0
@@ -713,7 +750,11 @@ export function createIntegrationsWebhooksRouter(hub) {
     const nextName = body.name !== undefined ? String(body.name).trim().slice(0, 80) || row.name : row.name;
     const nextDeliveryMode =
       body.deliveryMode === "direct" ? "direct" : body.deliveryMode === "product_map" ? "product_map" : row.delivery_mode;
-    const nextFixedPlan = body.fixedPlanTier !== undefined ? String(body.fixedPlanTier) : row.fixed_plan_tier;
+    const nextFixedPlan = body.fixedPlanTier !== undefined ? String(body.fixedPlanTier).trim().toLowerCase() : row.fixed_plan_tier;
+    const catalogPatch = typeof hub.getPlanCatalog === "function" ? hub.getPlanCatalog() : {};
+    if (body.fixedPlanTier !== undefined && Object.keys(catalogPatch).length > 0 && !catalogPatch[nextFixedPlan]) {
+      return res.status(400).json({ error: "invalid_plan", message: `Plano '${nextFixedPlan}' não encontrado no catálogo.` });
+    }
     const nextFixedUpgrades =
       body.fixedUpgrades !== undefined ? JSON.stringify(normalizeUpgradesList(body.fixedUpgrades)) : row.fixed_upgrades_json;
     const nextFixedDuration =
@@ -775,7 +816,11 @@ export function createIntegrationsWebhooksRouter(hub) {
       );
 
     if (Array.isArray(body.rules)) {
-      replaceIntegrationRules(row.id, body.rules);
+      try {
+        replaceIntegrationRules(row.id, body.rules);
+      } catch (err) {
+        return res.status(err.statusCode || 400).json({ error: err.code || "invalid_rule", message: err.message });
+      }
     }
 
     const updated = hub.db.prepare(`SELECT * FROM webhook_integrations WHERE id = ?;`).get(row.id);
@@ -871,11 +916,19 @@ export function createIntegrationsWebhooksRouter(hub) {
       return res.status(400).json({ error: "missing_match_value", message: "Informe o ID ou nome do produto para mapear." });
     }
 
-    const ruleAction = ["grant_plan", "add_upgrades_only", "create_new_license", "ignore"].includes(body.ruleAction)
+    const ruleAction = ["grant_plan", "add_upgrades_only", "add_extra_servers", "create_new_license", "ignore"].includes(body.ruleAction)
       ? body.ruleAction
       : "grant_plan";
-    const planTier = String(body.planTier || "individual");
+    const planTier = String(body.planTier || "individual").trim().toLowerCase();
+    const catalogPending = typeof hub.getPlanCatalog === "function" ? hub.getPlanCatalog() : {};
+    if ((ruleAction === "grant_plan" || ruleAction === "create_new_license") && Object.keys(catalogPending).length > 0 && !catalogPending[planTier]) {
+      return res.status(400).json({ error: "invalid_plan", message: `Plano '${planTier}' não encontrado no catálogo.` });
+    }
     const addUpgrades = normalizeUpgradesList(body.addUpgrades || []);
+    const rawDelta = Number(body.extraServersDelta ?? body.extra_servers_delta ?? 0);
+    const extraServersDelta = ruleAction === "add_extra_servers"
+      ? Math.min(100, Math.max(1, Math.round(Number.isFinite(rawDelta) ? rawDelta : 1)))
+      : 0;
     const durationDays =
       Number.isInteger(Number(body.durationDays)) && Number(body.durationDays) > 0 ? Number(body.durationDays) : null;
     const defaultAmountCents = Math.max(0, Math.round(Number(body.defaultAmountCents || 0) || 0));
@@ -886,8 +939,8 @@ export function createIntegrationsWebhooksRouter(hub) {
         .prepare(
           `INSERT INTO webhook_delivery_rules (
             id, integration_id, match_field, match_value, rule_action, plan_tier,
-            add_upgrades_json, duration_days, default_amount_cents, currency, label, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+            add_upgrades_json, extra_servers_delta, duration_days, default_amount_cents, currency, label, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
         )
         .run(
           `whr_${crypto.randomBytes(8).toString("hex")}`,
@@ -897,6 +950,7 @@ export function createIntegrationsWebhooksRouter(hub) {
           ruleAction,
           planTier,
           JSON.stringify(addUpgrades),
+          extraServersDelta,
           durationDays,
           defaultAmountCents,
           String(body.currency || delivery.currency || "BRL").toUpperCase(),

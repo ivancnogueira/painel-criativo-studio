@@ -442,13 +442,15 @@ describe("Fase 39 — Migração SQLite, 7 Gateways, Analytics, CSV, Inspetor/Re
     assert.equal(patchJson.license.max_servers, -1);
     assert.equal(patchJson.license.max_machines, 5);
     assert.equal(patchJson.license.notes, "Cliente VIP atualizado");
+    assert.match(patchJson.license.license_key, /^CRIA-AGIL-/);
+    assert.equal(patchJson.migration?.key_rotated, true);
 
-    // Filtro por status & plan_tier
+    // Filtro por status & plan_tier (chave rotacionada + antiga continua válida via alias)
     const filtered = await (
       await fetch(`${baseUrl}/api/admin/licenses?status=active&plan_tier=agencia_ilimitada`, { headers: { Cookie: cookie } })
     ).json();
     assert.equal(filtered.licenses.length, 1);
-    assert.equal(filtered.licenses[0].license_key, licKey);
+    assert.equal(filtered.licenses[0].license_key, patchJson.license.license_key);
 
     // Preview de e-mail
     const prevRes = await fetch(`${baseUrl}/api/admin/notifications/preview-email`, {

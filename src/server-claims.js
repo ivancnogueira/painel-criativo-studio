@@ -51,7 +51,7 @@ export function createServerClaimsRouter(hubApi) {
       res.status(403).json({ error: "unlinked_machine", message: "Dispositivo não vinculado à licença." });
       return null;
     }
-    return { row, licenseKey, machineId };
+    return { row, licenseKey: row.license_key, machineId };
   }
 
   function handleCreateClaim(req, res) {

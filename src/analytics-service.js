@@ -223,6 +223,17 @@ export function createAnalyticsService({ db, vault, requireAdmin }) {
     const activeMachinesTotal =
       db.prepare(`SELECT COUNT(*) AS total FROM license_machines lm JOIN licenses l ON l.id = lm.license_id WHERE lm.revoked_at IS NULL ${includeSimulated ? "" : "AND COALESCE(l.is_simulated, 0) = 0"};`).get()?.total || 0;
 
+    const planLabelMap = new Map(Object.entries(PLAN_LABELS));
+    try {
+      const planRows = db.prepare(`SELECT slug, nome_exibicao FROM custom_plans;`).all();
+      for (const pr of planRows) {
+        if (pr?.slug && pr?.nome_exibicao) planLabelMap.set(pr.slug, pr.nome_exibicao);
+      }
+    } catch {
+      // tabela custom_plans ausente em banco mínimo
+    }
+    const resolvePlanLabel = (slug) => planLabelMap.get(slug) || slug;
+
     const goalCfg = getGoal();
     const goalPercent = goalCfg.targetCents > 0 ? Number(((currSum.netRevenueCents / goalCfg.targetCents) * 100).toFixed(1)) : 0;
     const planMap = new Map();
@@ -243,7 +254,7 @@ export function createAnalyticsService({ db, vault, requireAdmin }) {
       currencyBreakdown[cur].count += 1;
 
       const pt = r.plan_tier || "other";
-      const pEntry = planMap.get(pt) || { plan_tier: pt, label: PLAN_LABELS[pt] || pt, revenueCents: 0, count: 0 };
+      const pEntry = planMap.get(pt) || { plan_tier: pt, label: resolvePlanLabel(pt), revenueCents: 0, count: 0 };
       pEntry.revenueCents += cents;
       pEntry.count += 1;
       planMap.set(pt, pEntry);
@@ -319,11 +330,30 @@ export function createAnalyticsService({ db, vault, requireAdmin }) {
   }
 
   function exportLicensesCsv(licenses = []) {
-    const headers = ["Chave", "Email", "Nome", "Telefone", "Plano", "Status", "Origem", "Valor (Centavos)", "Moeda", "Pagamento", "MaquinasAtivas", "MaxMaquinas", "ExpiraEm", "CriadoEm", "Notas"];
+    const headers = [
+      "Chave", "Email", "Nome", "Telefone", "Plano", "NomePlano", "MaxServidores", "ServidoresExtras",
+      "Status", "Origem", "Valor (Centavos)", "Moeda", "Pagamento", "MaquinasAtivas", "MaxMaquinas",
+      "ExpiraEm", "CriadoEm", "Notas",
+    ];
     const rows = licenses.map((l) => [
-      l.license_key, l.customer_email, l.customer_name || "", l.customer_phone || "", l.plan_tier, l.status, l.source_provider || "manual",
-      l.amount_cents || 0, l.currency || "BRL", l.payment_method || "", Array.isArray(l.devices) ? l.devices.length : 0,
-      l.custom_max_machines ?? l.max_machines, l.expires_at || "", l.created_at, l.notes || "",
+      l.license_key,
+      l.customer_email,
+      l.customer_name || "",
+      l.customer_phone || "",
+      l.plan_tier,
+      l.plan_label || PLAN_LABELS[l.plan_tier] || l.plan_tier,
+      l.effective_max_servers ?? l.max_servers,
+      l.extra_servers ?? 0,
+      l.status,
+      l.source_provider || "manual",
+      l.amount_cents || 0,
+      l.currency || "BRL",
+      l.payment_method || "",
+      Array.isArray(l.devices) ? l.devices.length : 0,
+      l.effective_max_machines ?? l.custom_max_machines ?? l.max_machines,
+      l.expires_at || "",
+      l.created_at,
+      l.notes || "",
     ]);
     return buildCsv(headers, rows);
   }

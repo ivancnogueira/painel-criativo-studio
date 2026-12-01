@@ -12,6 +12,52 @@ export function ensureColumns(db, tableName, columns) {
   }
 }
 
+export function rebuildTableIfCheckContains(db, tableName, predicateOrNeedle, createNewSql, recreateIndexesSql = "") {
+  const row = db.prepare(`SELECT sql FROM sqlite_master WHERE type='table' AND name = ?;`).get(tableName);
+  if (!row) return false;
+  const tableSql = String(row.sql || "");
+  const shouldRebuild =
+    typeof predicateOrNeedle === "function" ? predicateOrNeedle(tableSql) : tableSql.includes(predicateOrNeedle);
+  if (!shouldRebuild) return false;
+
+  const oldCols = db
+    .prepare(`PRAGMA table_info(${tableName});`)
+    .all()
+    .map((c) => c.name);
+  db.exec("PRAGMA foreign_keys = OFF;");
+  try {
+    db.exec("BEGIN IMMEDIATE;");
+    db.exec(`DROP TABLE IF EXISTS ${tableName}_new;`);
+    db.exec(createNewSql);
+    const newCols = db
+      .prepare(`PRAGMA table_info(${tableName}_new);`)
+      .all()
+      .map((c) => c.name);
+    const shared = oldCols.filter((c) => newCols.includes(c)).join(", ");
+    if (shared.length > 0) {
+      db.exec(`INSERT INTO ${tableName}_new (${shared}) SELECT ${shared} FROM ${tableName};`);
+    }
+    db.exec(`DROP TABLE ${tableName};`);
+    db.exec(`ALTER TABLE ${tableName}_new RENAME TO ${tableName};`);
+    if (recreateIndexesSql) db.exec(recreateIndexesSql);
+    db.exec("COMMIT;");
+  } catch (err) {
+    try {
+      db.exec("ROLLBACK;");
+    } catch {
+      // ignora erro ao desfazer
+    }
+    throw err;
+  } finally {
+    db.exec("PRAGMA foreign_keys = ON;");
+  }
+  const violations = db.prepare("PRAGMA foreign_key_check;").all();
+  if (violations.length > 0) {
+    throw new Error(`foreign_key_check falhou após reconstruir ${tableName}: ${violations.length} violação(ões)`);
+  }
+  return true;
+}
+
 export function ensureSchemaAndMigrations(db) {
   db.exec(`
     PRAGMA journal_mode = WAL;
@@ -39,11 +85,14 @@ export function ensureSchemaAndMigrations(db) {
       customer_email TEXT NOT NULL,
       customer_name TEXT,
       customer_phone TEXT,
-      plan_tier TEXT NOT NULL CHECK(plan_tier IN ('individual', 'agencia_10', 'agencia_ilimitada')),
+      plan_tier TEXT NOT NULL,
       status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'suspended', 'revoked', 'expired')),
       max_servers INTEGER NOT NULL,
       max_machines INTEGER NOT NULL,
       custom_max_machines INTEGER,
+      extra_servers INTEGER NOT NULL DEFAULT 0,
+      custom_max_servers INTEGER,
+      plan_label TEXT,
       upgrades_json TEXT NOT NULL DEFAULT '[]',
       expires_at TEXT,
       created_at TEXT NOT NULL,
@@ -135,9 +184,10 @@ export function ensureSchemaAndMigrations(db) {
       integration_id TEXT NOT NULL REFERENCES webhook_integrations(id) ON DELETE CASCADE,
       match_field TEXT NOT NULL DEFAULT 'product_id' CHECK(match_field IN ('product_id', 'offer_name')),
       match_value TEXT NOT NULL,
-      rule_action TEXT NOT NULL DEFAULT 'grant_plan' CHECK(rule_action IN ('grant_plan', 'add_upgrades_only', 'create_new_license', 'ignore')),
+      rule_action TEXT NOT NULL DEFAULT 'grant_plan' CHECK(rule_action IN ('grant_plan', 'add_upgrades_only', 'add_extra_servers', 'create_new_license', 'ignore')),
       plan_tier TEXT DEFAULT 'individual',
       add_upgrades_json TEXT NOT NULL DEFAULT '[]',
+      extra_servers_delta INTEGER NOT NULL DEFAULT 0,
       duration_days INTEGER,
       default_amount_cents INTEGER NOT NULL DEFAULT 0,
       currency TEXT NOT NULL DEFAULT 'BRL',
@@ -156,9 +206,10 @@ export function ensureSchemaAndMigrations(db) {
       transaction_id TEXT NOT NULL,
       product_id TEXT,
       offer_name TEXT,
-      grant_type TEXT NOT NULL DEFAULT 'plan' CHECK(grant_type IN ('plan', 'upgrade', 'renewal')),
+      grant_type TEXT NOT NULL DEFAULT 'plan' CHECK(grant_type IN ('plan', 'upgrade', 'renewal', 'extra_servers')),
       plan_tier TEXT,
       upgrades_json TEXT NOT NULL DEFAULT '[]',
+      extra_servers_delta INTEGER NOT NULL DEFAULT 0,
       amount_cents INTEGER NOT NULL DEFAULT 0,
       currency TEXT NOT NULL DEFAULT 'BRL',
       status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'revoked')),
@@ -219,7 +270,115 @@ export function ensureSchemaAndMigrations(db) {
     { name: "last_email_status", definition: "TEXT" },
     { name: "last_whatsapp_status", definition: "TEXT" },
     { name: "last_delivery_at", definition: "TEXT" },
+    { name: "extra_servers", definition: "INTEGER NOT NULL DEFAULT 0" },
+    { name: "custom_max_servers", definition: "INTEGER" },
+    { name: "plan_label", definition: "TEXT" },
   ]);
+
+  rebuildTableIfCheckContains(
+    db,
+    "licenses",
+    (sql) => sql.includes("CHECK") && sql.includes("agencia_ilimitada"),
+    `
+      CREATE TABLE licenses_new (
+        id TEXT PRIMARY KEY,
+        license_key TEXT NOT NULL UNIQUE,
+        customer_email TEXT NOT NULL,
+        customer_name TEXT,
+        customer_phone TEXT,
+        plan_tier TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'suspended', 'revoked', 'expired')),
+        max_servers INTEGER NOT NULL,
+        max_machines INTEGER NOT NULL,
+        custom_max_machines INTEGER,
+        extra_servers INTEGER NOT NULL DEFAULT 0,
+        custom_max_servers INTEGER,
+        plan_label TEXT,
+        upgrades_json TEXT NOT NULL DEFAULT '[]',
+        expires_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        amount_cents INTEGER DEFAULT 0,
+        currency TEXT DEFAULT 'BRL',
+        payment_method TEXT,
+        source_provider TEXT DEFAULT 'manual',
+        is_simulated INTEGER DEFAULT 0,
+        notes TEXT,
+        delivery_token TEXT,
+        last_email_status TEXT,
+        last_whatsapp_status TEXT,
+        last_delivery_at TEXT
+      );
+    `,
+    `
+      CREATE INDEX IF NOT EXISTS idx_licenses_email ON licenses(lower(customer_email));
+      CREATE INDEX IF NOT EXISTS idx_licenses_status_plan ON licenses(status, plan_tier);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_licenses_delivery_token ON licenses(delivery_token) WHERE delivery_token IS NOT NULL;
+    `,
+  );
+
+  ensureColumns(db, "webhook_delivery_rules", [
+    { name: "extra_servers_delta", definition: "INTEGER NOT NULL DEFAULT 0" },
+  ]);
+
+  rebuildTableIfCheckContains(
+    db,
+    "webhook_delivery_rules",
+    (sql) => !sql.includes("add_extra_servers"),
+    `
+      CREATE TABLE webhook_delivery_rules_new (
+        id TEXT PRIMARY KEY,
+        integration_id TEXT NOT NULL REFERENCES webhook_integrations(id) ON DELETE CASCADE,
+        match_field TEXT NOT NULL DEFAULT 'product_id' CHECK(match_field IN ('product_id', 'offer_name')),
+        match_value TEXT NOT NULL,
+        rule_action TEXT NOT NULL DEFAULT 'grant_plan' CHECK(rule_action IN ('grant_plan', 'add_upgrades_only', 'add_extra_servers', 'create_new_license', 'ignore')),
+        plan_tier TEXT DEFAULT 'individual',
+        add_upgrades_json TEXT NOT NULL DEFAULT '[]',
+        extra_servers_delta INTEGER NOT NULL DEFAULT 0,
+        duration_days INTEGER,
+        default_amount_cents INTEGER NOT NULL DEFAULT 0,
+        currency TEXT NOT NULL DEFAULT 'BRL',
+        label TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+    `,
+    `CREATE INDEX IF NOT EXISTS idx_wh_rules_integration ON webhook_delivery_rules(integration_id);`,
+  );
+
+  ensureColumns(db, "license_transactions", [
+    { name: "extra_servers_delta", definition: "INTEGER NOT NULL DEFAULT 0" },
+  ]);
+
+  rebuildTableIfCheckContains(
+    db,
+    "license_transactions",
+    (sql) => !sql.includes("'extra_servers'"),
+    `
+      CREATE TABLE license_transactions_new (
+        id TEXT PRIMARY KEY,
+        license_id TEXT NOT NULL REFERENCES licenses(id) ON DELETE CASCADE,
+        provider TEXT NOT NULL,
+        integration_id TEXT,
+        transaction_id TEXT NOT NULL,
+        product_id TEXT,
+        offer_name TEXT,
+        grant_type TEXT NOT NULL DEFAULT 'plan' CHECK(grant_type IN ('plan', 'upgrade', 'renewal', 'extra_servers')),
+        plan_tier TEXT,
+        upgrades_json TEXT NOT NULL DEFAULT '[]',
+        extra_servers_delta INTEGER NOT NULL DEFAULT 0,
+        amount_cents INTEGER NOT NULL DEFAULT 0,
+        currency TEXT NOT NULL DEFAULT 'BRL',
+        status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'revoked')),
+        created_at TEXT NOT NULL,
+        revoked_at TEXT
+      );
+    `,
+    `
+      CREATE INDEX IF NOT EXISTS idx_lic_tx_license ON license_transactions(license_id);
+      CREATE INDEX IF NOT EXISTS idx_lic_tx_lookup ON license_transactions(provider, transaction_id);
+    `,
+  );
 
   db.exec(`
     CREATE UNIQUE INDEX IF NOT EXISTS idx_sales_deliveries_id ON sales_webhook_deliveries(id) WHERE id IS NOT NULL;
@@ -290,5 +449,87 @@ export function ensureSchemaAndMigrations(db) {
 
     CREATE INDEX IF NOT EXISTS idx_meta_relay_logs_created ON meta_relay_logs(created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_meta_relay_logs_channel ON meta_relay_logs(channel_id, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS custom_plans (
+      slug TEXT PRIMARY KEY,
+      nome_exibicao TEXT NOT NULL,
+      prefix TEXT NOT NULL,
+      max_servers INTEGER NOT NULL DEFAULT 2,
+      max_machines INTEGER NOT NULL DEFAULT 2,
+      default_upgrades_json TEXT NOT NULL DEFAULT '[]',
+      default_price_cents INTEGER NOT NULL DEFAULT 0,
+      sort_order INTEGER NOT NULL DEFAULT 100,
+      is_system INTEGER NOT NULL DEFAULT 0,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      description TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_custom_plans_prefix ON custom_plans(upper(prefix));
+
+    CREATE TABLE IF NOT EXISTS license_key_aliases (
+      id TEXT PRIMARY KEY,
+      license_id TEXT NOT NULL REFERENCES licenses(id) ON DELETE CASCADE,
+      old_key TEXT NOT NULL,
+      new_key TEXT NOT NULL,
+      from_plan TEXT,
+      to_plan TEXT,
+      actor TEXT NOT NULL DEFAULT 'admin',
+      migrated_at TEXT NOT NULL
+    );
+
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_license_key_aliases_old_key ON license_key_aliases(upper(old_key));
+    CREATE INDEX IF NOT EXISTS idx_license_key_aliases_license ON license_key_aliases(license_id, migrated_at DESC);
   `);
+
+  const nowSeed = new Date().toISOString();
+  const seedStmt = db.prepare(
+    `INSERT OR IGNORE INTO custom_plans (
+       slug, nome_exibicao, prefix, max_servers, max_machines,
+       default_upgrades_json, default_price_cents, sort_order, is_system, is_active, description, created_at, updated_at
+     ) VALUES (?, ?, ?, ?, ?, '[]', 0, ?, 1, 1, ?, ?, ?);`,
+  );
+  seedStmt.run("individual", "Licença Individual", "IND", 2, 2, 10, "Plano base individual com até 2 servidores/marcas.", nowSeed, nowSeed);
+  seedStmt.run("agencia_10", "Licença Agência 10", "AG10", 10, 3, 20, "Plano para agências com até 10 servidores/marcas.", nowSeed, nowSeed);
+  seedStmt.run("agencia_ilimitada", "Licença Agência Ilimitada", "AGIL", -1, 5, 30, "Plano com servidores/marcas ilimitados.", nowSeed, nowSeed);
+
+  // Migra plan_catalog_overrides legado de painel_settings apenas uma vez
+  const overridesMigrated = db
+    .prepare(`SELECT setting_value FROM painel_settings WHERE setting_key = 'plan_catalog_overrides_migrated' LIMIT 1;`)
+    .get();
+  if (!overridesMigrated) {
+    const legacyOverridesRow = db
+      .prepare(`SELECT setting_value FROM painel_settings WHERE setting_key = 'plan_catalog_overrides' LIMIT 1;`)
+      .get();
+    if (legacyOverridesRow?.setting_value) {
+      try {
+        const parsed = JSON.parse(legacyOverridesRow.setting_value);
+        if (parsed && typeof parsed === "object") {
+          const updStmt = db.prepare(
+            `UPDATE custom_plans
+             SET nome_exibicao = ?, max_servers = ?, max_machines = ?, default_price_cents = ?, updated_at = ?
+             WHERE slug = ?;`,
+          );
+          for (const slug of ["individual", "agencia_10", "agencia_ilimitada"]) {
+            const ov = parsed[slug];
+            if (!ov || typeof ov !== "object") continue;
+            const cur = db.prepare(`SELECT * FROM custom_plans WHERE slug = ?;`).get(slug);
+            if (!cur) continue;
+            const nextName = String(ov.nome_exibicao || cur.nome_exibicao).trim() || cur.nome_exibicao;
+            const nextServers = Number.isInteger(Number(ov.max_servers)) && Number(ov.max_servers) !== 0 ? Number(ov.max_servers) : cur.max_servers;
+            const nextMachines = Number.isInteger(Number(ov.max_machines)) && Number(ov.max_machines) > 0 ? Number(ov.max_machines) : cur.max_machines;
+            const nextPrice = Number.isFinite(Number(ov.default_price_cents)) ? Math.max(0, Math.round(Number(ov.default_price_cents))) : cur.default_price_cents;
+            updStmt.run(nextName, nextServers, nextMachines, nextPrice, nowSeed, slug);
+          }
+        }
+      } catch {
+        // ignora JSON inválido
+      }
+    }
+    db.prepare(
+      `INSERT OR REPLACE INTO painel_settings (setting_key, setting_value, is_secret, updated_at)
+       VALUES ('plan_catalog_overrides_migrated', '1', 0, ?);`,
+    ).run(nowSeed);
+  }
 }
