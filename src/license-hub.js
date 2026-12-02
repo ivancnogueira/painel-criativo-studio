@@ -785,14 +785,25 @@ export function createLicenseHub(options = {}) {
     return getPlanCatalog();
   }
 
-  function resolveExpiresAt(existingExpiresAt, explicitExpiresAt, durationDays) {
+  function resolveExpiresAt(
+    existingExpiresAt,
+    explicitExpiresAt,
+    durationDays,
+    { hasExisting = false, ruleAction = "grant_plan", isRenewal = false, isDowngrade = false } = {},
+  ) {
     if (explicitExpiresAt) return explicitExpiresAt;
+    if (hasExisting && isDowngrade) return existingExpiresAt || null;
     const days = Number(durationDays);
-    if (!Number.isFinite(days) || days <= 0) return existingExpiresAt || null;
-    const nowMs = Date.now();
-    const existingMs = existingExpiresAt ? Date.parse(existingExpiresAt) : NaN;
-    const baseMs = Number.isFinite(existingMs) && existingMs > nowMs ? existingMs : nowMs;
-    return new Date(baseMs + Math.round(days) * 24 * 60 * 60 * 1000).toISOString();
+    if (Number.isFinite(days) && days > 0) {
+      // Preserva vitalício se a licença existente ativa não possui expiração
+      if (hasExisting && !existingExpiresAt) return null;
+      const nowMs = Date.now();
+      const existingMs = existingExpiresAt ? Date.parse(existingExpiresAt) : NaN;
+      const baseMs = Number.isFinite(existingMs) && existingMs > nowMs ? existingMs : nowMs;
+      return new Date(baseMs + Math.round(days) * 24 * 60 * 60 * 1000).toISOString();
+    }
+    if ((ruleAction === "grant_plan" || ruleAction === "upgrade_lifetime") && !isRenewal) return null;
+    return existingExpiresAt || null;
   }
 
   function recordLicenseTransaction({
@@ -886,7 +897,20 @@ export function createLicenseHub(options = {}) {
 
     if (existing) {
       const nextSim = existing.is_simulated === 0 ? 0 : simInt;
-      const nextExpiresAt = resolveExpiresAt(existing.expires_at, expiresAt, durationDays);
+      const existingPlanSort =
+        catalog[existing.plan_tier]?.sort_order ?? (PLAN_RANK[existing.plan_tier] ? PLAN_RANK[existing.plan_tier] * 10 : 10);
+      const incomingPlanSort = planMeta?.sort_order ?? (PLAN_RANK[safePlan] ? PLAN_RANK[safePlan] * 10 : 10);
+      const isPlanDowngrade =
+        ruleAction !== "add_upgrades_only" &&
+        ruleAction !== "upgrade_lifetime" &&
+        ruleAction !== "add_extra_servers" &&
+        incomingPlanSort < existingPlanSort;
+      const nextExpiresAt = resolveExpiresAt(existing.expires_at, expiresAt, durationDays, {
+        hasExisting: true,
+        ruleAction,
+        isRenewal,
+        isDowngrade: isPlanDowngrade,
+      });
       const deliveryToken = existing.delivery_token || crypto.randomBytes(16).toString("hex");
 
       if (ruleAction === "add_extra_servers") {
@@ -936,9 +960,11 @@ export function createLicenseHub(options = {}) {
       }
 
       const existingUpgrades = parseUpgradesJson(existing.upgrades_json);
-      const existingPlanSort = catalog[existing.plan_tier]?.sort_order ?? (PLAN_RANK[existing.plan_tier] ? PLAN_RANK[existing.plan_tier] * 10 : 10);
-      const incomingPlanSort = planMeta?.sort_order ?? (PLAN_RANK[safePlan] ? PLAN_RANK[safePlan] * 10 : 10);
-      const isPlanUpgrade = ruleAction !== "add_upgrades_only" && safePlan !== existing.plan_tier && incomingPlanSort > existingPlanSort;
+      const isPlanUpgrade =
+        ruleAction !== "add_upgrades_only" &&
+        ruleAction !== "upgrade_lifetime" &&
+        safePlan !== existing.plan_tier &&
+        incomingPlanSort > existingPlanSort;
       const nextPlan = isPlanUpgrade ? safePlan : existing.plan_tier;
       const nextMeta = catalog[nextPlan] || PLAN_MATRIX[nextPlan] || PLAN_MATRIX.individual;
       const mergedUpgrades = Array.from(
@@ -999,7 +1025,12 @@ export function createLicenseHub(options = {}) {
         targetLicenseId,
       );
 
-      const grantType = ruleAction === "add_upgrades_only" ? "upgrade" : isRenewal ? "renewal" : "plan";
+      const grantType =
+        ruleAction === "add_upgrades_only" || ruleAction === "upgrade_lifetime"
+          ? "upgrade"
+          : isRenewal
+            ? "renewal"
+            : "plan";
       recordLicenseTransaction({
         licenseId: targetLicenseId,
         provider: safeProvider,
@@ -1031,7 +1062,11 @@ export function createLicenseHub(options = {}) {
     const id = `lic_${crypto.randomUUID().replaceAll("-", "").slice(0, 16)}`;
     const licenseKey = generateUniqueLicenseKey(safePlan, catalog);
     const deliveryToken = crypto.randomBytes(16).toString("hex");
-    const initialExpiresAt = resolveExpiresAt(null, expiresAt, durationDays);
+    const initialExpiresAt = resolveExpiresAt(null, expiresAt, durationDays, {
+      hasExisting: false,
+      ruleAction,
+      isRenewal,
+    });
     const initialExtraServers = ruleAction === "add_extra_servers" ? Math.max(1, parsedDelta || 1) : 0;
 
     db.prepare(

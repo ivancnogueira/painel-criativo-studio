@@ -311,7 +311,14 @@ export function createIntegrationsWebhooksRouter(hub) {
       if (!matchValue) continue;
       const matchField = (r?.matchField ?? r?.match_field) === "offer_name" ? "offer_name" : "product_id";
       const rawAction = r?.ruleAction ?? r?.rule_action;
-      const ruleAction = ["grant_plan", "add_upgrades_only", "add_extra_servers", "create_new_license", "ignore"].includes(rawAction)
+      const ruleAction = [
+        "grant_plan",
+        "add_upgrades_only",
+        "upgrade_lifetime",
+        "add_extra_servers",
+        "create_new_license",
+        "ignore",
+      ].includes(rawAction)
         ? rawAction
         : "grant_plan";
       const planTier = String(r?.planTier ?? r?.plan_tier ?? "individual").trim().toLowerCase();
@@ -578,7 +585,9 @@ export function createIntegrationsWebhooksRouter(hub) {
 
     const deliveryKey = `${integration.id}:${txId}:${extracted.eventName || "approved"}`;
     const appliedPlan =
-      rule.ruleAction === "add_upgrades_only" || rule.ruleAction === "add_extra_servers"
+      rule.ruleAction === "add_upgrades_only" ||
+      rule.ruleAction === "upgrade_lifetime" ||
+      rule.ruleAction === "add_extra_servers"
         ? lic.plan_tier
         : rule.planTier;
 
@@ -916,7 +925,14 @@ export function createIntegrationsWebhooksRouter(hub) {
       return res.status(400).json({ error: "missing_match_value", message: "Informe o ID ou nome do produto para mapear." });
     }
 
-    const ruleAction = ["grant_plan", "add_upgrades_only", "add_extra_servers", "create_new_license", "ignore"].includes(body.ruleAction)
+    const ruleAction = [
+      "grant_plan",
+      "add_upgrades_only",
+      "upgrade_lifetime",
+      "add_extra_servers",
+      "create_new_license",
+      "ignore",
+    ].includes(body.ruleAction)
       ? body.ruleAction
       : "grant_plan";
     const planTier = String(body.planTier || "individual").trim().toLowerCase();

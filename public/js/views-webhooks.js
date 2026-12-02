@@ -279,6 +279,7 @@ async function openDeliveryInspector(deliveryId, onAfterAction) {
                         <option value="grant_plan">Liberar Plano</option>
                         <option value="add_extra_servers">Adicionar servidores extras (+N)</option>
                         <option value="add_upgrades_only">Apenas Adicionar Upgrades</option>
+                        <option value="upgrade_lifetime">Adicionar Upgrades + Tornar Vitalício</option>
                       </select>
                     </label>
                   </div>
@@ -1094,6 +1095,7 @@ registerView("webhooks", {
                   <option value="grant_plan" ${r.ruleAction === "grant_plan" ? "selected" : ""}>Liberar Plano</option>
                   <option value="add_extra_servers" ${r.ruleAction === "add_extra_servers" ? "selected" : ""}>Servidores (+N)</option>
                   <option value="add_upgrades_only" ${r.ruleAction === "add_upgrades_only" ? "selected" : ""}>Só Upgrade</option>
+                  <option value="upgrade_lifetime" ${r.ruleAction === "upgrade_lifetime" ? "selected" : ""}>Adicionar Upgrades + Tornar Vitalício</option>
                   <option value="create_new_license" ${r.ruleAction === "create_new_license" ? "selected" : ""}>Nova Chave</option>
                   <option value="ignore" ${r.ruleAction === "ignore" ? "selected" : ""}>Ignorar</option>
                 </select>

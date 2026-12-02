@@ -867,4 +867,89 @@ describe("Novo Motor de Webhooks (14 Plataformas), Entregas & Proteções de Lic
     assert.ok(tx134);
     assert.equal(tx134.amount_cents, 9700);
   });
+
+  it("Fluxo Workshop: Trial de 7 dias converte em Vitalício (expires_at = null) e Vitalício existente não é rebaixado por Trial", async () => {
+    const { licenseHub } = await startServer();
+
+    // 1) Compra do ingresso com Passe Workshop de 7 dias (individual, sem upgrades)
+    const trialLic = licenseHub.issueOrUpdateLicenseFromSale({
+      email: "aluno.workshop@exemplo.invalid",
+      customerName: "Aluno Teste Workshop",
+      planTier: "individual",
+      addUpgrades: [],
+      durationDays: 7,
+      ruleAction: "grant_plan",
+      provider: "kiwify",
+      transactionId: "WK-TRIAL-01",
+      amountCents: 990,
+      currency: "BRL",
+    });
+    assert.equal(trialLic.plan_tier, "individual");
+    assert.ok(trialLic.expires_at, "Passe Trial deve possuir data de expiração");
+
+    // 2) Upgrade no workshop para Agência Ilimitada Vitalício (durationDays = null)
+    const vitalicioLic = licenseHub.issueOrUpdateLicenseFromSale({
+      email: "aluno.workshop@exemplo.invalid",
+      customerName: "Aluno Teste Workshop",
+      planTier: "agencia_ilimitada",
+      addUpgrades: ["bonus", "video"],
+      durationDays: null,
+      ruleAction: "grant_plan",
+      provider: "kiwify",
+      transactionId: "WK-LIFETIME-01",
+      amountCents: 19700,
+      currency: "BRL",
+    });
+    assert.equal(vitalicioLic.plan_tier, "agencia_ilimitada");
+    assert.deepEqual(vitalicioLic.upgrades.sort(), ["bonus", "video"]);
+    assert.equal(vitalicioLic.expires_at, null, "Upgrade para vitalício deve limpar expires_at para null");
+
+    // 3) Cliente que JÁ tem licença vitalícia compra ingresso Trial 7 dias -> mantém plano superior e vitalício
+    const protectedLic = licenseHub.issueOrUpdateLicenseFromSale({
+      email: "aluno.workshop@exemplo.invalid",
+      customerName: "Aluno Teste Workshop",
+      planTier: "individual",
+      addUpgrades: [],
+      durationDays: 7,
+      ruleAction: "grant_plan",
+      provider: "kiwify",
+      transactionId: "WK-TRIAL-02",
+      amountCents: 990,
+      currency: "BRL",
+    });
+    assert.equal(protectedLic.plan_tier, "agencia_ilimitada");
+    assert.equal(protectedLic.expires_at, null, "Licença vitalícia existente não pode receber expiração de trial");
+
+    // 4) Ordem bump Individual (+R$ 37 Vitalício): licença Individual anual (365d) -> ruleAction: upgrade_lifetime zera expires_at e adiciona upgrades
+    const annualIndLic = licenseHub.issueOrUpdateLicenseFromSale({
+      email: "ind.bump@exemplo.invalid",
+      customerName: "Cliente Individual Anual",
+      planTier: "individual",
+      addUpgrades: [],
+      durationDays: 365,
+      ruleAction: "grant_plan",
+      provider: "greenn",
+      transactionId: "WK-IND-ANNUAL-01",
+      amountCents: 9700,
+      currency: "BRL",
+    });
+    assert.equal(annualIndLic.plan_tier, "individual");
+    assert.ok(annualIndLic.expires_at, "Licença Individual anual deve ter expiração inicial");
+
+    const bumpLifetimeLic = licenseHub.issueOrUpdateLicenseFromSale({
+      email: "ind.bump@exemplo.invalid",
+      customerName: "Cliente Individual Anual",
+      planTier: "individual",
+      addUpgrades: ["bonus", "video"],
+      durationDays: null,
+      ruleAction: "upgrade_lifetime",
+      provider: "greenn",
+      transactionId: "WK-IND-BUMP-37",
+      amountCents: 3700,
+      currency: "BRL",
+    });
+    assert.equal(bumpLifetimeLic.plan_tier, "individual");
+    assert.deepEqual(bumpLifetimeLic.upgrades.sort(), ["bonus", "video"]);
+    assert.equal(bumpLifetimeLic.expires_at, null, "Ação upgrade_lifetime deve tornar a licença vitalícia (expires_at = null)");
+  });
 });
