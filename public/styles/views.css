@@ -620,7 +620,7 @@
 .mapping-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
 .rule-row-card {
   display: grid;
-  grid-template-columns: 110px 1.2fr 150px 130px auto 80px 90px auto;
+  grid-template-columns: 105px 1.1fr 140px 125px auto 72px 84px 115px auto;
   gap: 8px;
   align-items: center;
   padding: 10px;

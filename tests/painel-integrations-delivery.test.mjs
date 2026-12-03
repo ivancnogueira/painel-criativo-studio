@@ -952,4 +952,170 @@ describe("Novo Motor de Webhooks (14 Plataformas), Entregas & Proteções de Lic
     assert.deepEqual(bumpLifetimeLic.upgrades.sort(), ["bonus", "video"]);
     assert.equal(bumpLifetimeLic.expires_at, null, "Ação upgrade_lifetime deve tornar a licença vitalícia (expires_at = null)");
   });
+
+  it("Plano Workshop 7 Dias (workshop_trial_7d): seed automático, validade 7d sem durationDays, e-mail exclusivo, portal /api/delivery e upgrade sem downgrade", async () => {
+    const { baseUrl, cookie, licenseHub, sentEmails } = await startServer();
+
+    // 1) Verifica plano seedado workshop_trial_7d no catálogo admin
+    const plansRes = await fetch(`${baseUrl}/api/admin/plans`, { headers: { Cookie: cookie } });
+    assert.equal(plansRes.status, 200);
+    const plansJson = await plansRes.json();
+    const wsPlan = plansJson.plansList.find((p) => p.slug === "workshop_trial_7d");
+    assert.ok(wsPlan, "Plano workshop_trial_7d deve vir pré-cadastrado");
+    assert.equal(wsPlan.prefix, "WKS7");
+    assert.equal(wsPlan.default_duration_days, 7);
+    assert.equal(wsPlan.default_price_cents, 990);
+    assert.equal(wsPlan.sort_order, 5);
+    assert.equal(wsPlan.is_system, false);
+
+    // 2) Cria integração Greenn mapeando produto Workshop para workshop_trial_7d (sem durationDays explícito na regra!) e produto Ilimitado
+    const createIntRes = await fetch(`${baseUrl}/api/admin/integrations`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: cookie },
+      body: JSON.stringify({
+        platform: "greenn",
+        name: "Workshop Greenn",
+        deliveryMode: "product_map",
+        sendEmail: true,
+        sendWhatsapp: false,
+        isActive: true,
+        fieldMapping: {
+          email: "client.email",
+          name: "client.name",
+          phone: "client.cellphone",
+          externalId: "sale.id",
+          statusField: "currentStatus",
+          amountField: "sale.amount",
+          amountUnit: "decimal",
+          productIdField: "product.id",
+          offerNameField: "product.name",
+          approveValues: ["paid"],
+          renewValues: ["renewed"],
+          revokeValues: ["refunded"],
+        },
+        rules: [
+          {
+            matchField: "product_id",
+            matchValue: "39740754",
+            ruleAction: "grant_plan",
+            planTier: "workshop_trial_7d",
+            addUpgrades: [],
+            durationDays: null,
+            emailTemplate: "auto",
+            defaultAmountCents: 990,
+            label: "Ingresso Workshop 9,90",
+          },
+          {
+            matchField: "product_id",
+            matchValue: "207841",
+            ruleAction: "grant_plan",
+            planTier: "agencia_ilimitada",
+            addUpgrades: ["bonus", "video"],
+            durationDays: null,
+            emailTemplate: "default",
+            defaultAmountCents: 19700,
+            label: "Agência Ilimitada Vitalício",
+          },
+        ],
+      }),
+    });
+    assert.equal(createIntRes.status, 201);
+    const intJson = await createIntRes.json();
+    const webhookParsed = new URL(intJson.integration.webhookUrlWithToken);
+    const webhookUrl = `${baseUrl}${webhookParsed.pathname}${webhookParsed.search}`;
+
+    // 3) Simula compra do ingresso R$ 9,90 pelo webhook
+    const wh1 = await fetch(webhookUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        currentStatus: "paid",
+        sale: { id: "WKS-TX-01", amount: 9.9 },
+        product: { id: "39740754", name: "Ingresso Workshop Lote Zero" },
+        client: { name: "Marina Consultora", email: "marina@agencia.invalid", cellphone: "11999998888" },
+      }),
+    });
+    assert.equal(wh1.status, 200);
+    const wh1Json = await wh1.json();
+    assert.equal(wh1Json.plan_tier, "workshop_trial_7d");
+    assert.ok(wh1Json.license_key.startsWith("CRIA-WKS7-"), `Chave esperada CRIA-WKS7-..., veio ${wh1Json.license_key}`);
+
+    const licTrial = licenseHub.findLicenseByKey(wh1Json.license_key);
+    assert.ok(licTrial.expires_at, "Licença workshop_trial_7d deve aplicar validade padrão de 7 dias automaticamente");
+    const daysRemaining = (Date.parse(licTrial.expires_at) - Date.now()) / (24 * 60 * 60 * 1000);
+    assert.ok(daysRemaining > 6.8 && daysRemaining < 7.2, `Validade esperada ~7 dias, veio ${daysRemaining}`);
+
+    assert.equal(sentEmails.length, 1);
+    const wsMail = sentEmails[0];
+    assert.ok(wsMail.subject.includes("Workshop CriativoOS"), `Assunto inesperado: ${wsMail.subject}`);
+    assert.ok(wsMail.html.includes("https://chat.whatsapp.com/J2fNDU3R1FuAhbaFQrRCN5"), "E-mail do Workshop deve conter link do Grupo VIP fechado");
+    assert.ok(wsMail.html.includes("https://criativoos.com.br/ficha-do-negocio"), "E-mail do Workshop deve conter link da Ficha do Negócio");
+
+    // 4) Valida endpoint público /api/delivery/:token para Trial Workshop
+    const delivRes = await fetch(`${baseUrl}/api/delivery/${encodeURIComponent(licTrial.delivery_token)}`);
+    assert.equal(delivRes.status, 200);
+    const delivJson = await delivRes.json();
+    assert.equal(delivJson.delivery.is_workshop_trial, true);
+    assert.equal(delivJson.delivery.support_group_url, "https://chat.whatsapp.com/J2fNDU3R1FuAhbaFQrRCN5");
+    assert.equal(delivJson.delivery.workshop_ficha_url, "https://criativoos.com.br/ficha-do-negocio");
+
+    // 5) Compra de upgrade no sábado para Agência Ilimitada Vitalício no mesmo e-mail -> chave rotaciona, expira zera para null e dispara e-mail padrão plan_migrated
+    const wh2 = await fetch(webhookUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        currentStatus: "paid",
+        sale: { id: "WKS-TX-02", amount: 197.0 },
+        product: { id: "207841", name: "Agência Ilimitada Vitalício" },
+        client: { name: "Marina Consultora", email: "marina@agencia.invalid", cellphone: "11999998888" },
+      }),
+    });
+    assert.equal(wh2.status, 200);
+    const wh2Json = await wh2.json();
+    assert.equal(wh2Json.plan_tier, "agencia_ilimitada");
+    assert.ok(wh2Json.license_key.startsWith("CRIA-AGIL-"));
+
+    const licUpgraded = licenseHub.findLicenseByKey(wh2Json.license_key);
+    assert.equal(licUpgraded.expires_at, null, "Upgrade para Agência Ilimitada deve tornar vitalício");
+    assert.ok(licenseHub.findLicenseByKey(wh1Json.license_key), "Chave anterior CRIA-WKS7-... deve continuar resolvida via alias");
+    assert.equal(sentEmails.length, 2);
+    assert.ok(sentEmails[1].subject.includes("atualizado"), `Segundo e-mail deve ser de migração: ${sentEmails[1].subject}`);
+
+    // 6) Compra acidental posterior de ingresso R$ 9,90 por quem já tem Vitalício -> não rebaixa nem coloca expiração
+    const wh3 = await fetch(webhookUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        currentStatus: "paid",
+        sale: { id: "WKS-TX-03", amount: 9.9 },
+        product: { id: "39740754", name: "Ingresso Workshop Lote Zero" },
+        client: { name: "Marina Consultora", email: "marina@agencia.invalid", cellphone: "11999998888" },
+      }),
+    });
+    assert.equal(wh3.status, 200);
+    const licAfterProtected = licenseHub.findLicenseByKey(wh2Json.license_key);
+    assert.equal(licAfterProtected.plan_tier, "agencia_ilimitada");
+    assert.equal(licAfterProtected.expires_at, null);
+
+    // 7) Preview e Teste de E-mail do Workshop via API Admin
+    const prevRes = await fetch(`${baseUrl}/api/admin/notifications/preview-email`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: cookie },
+      body: JSON.stringify({ event_type: "workshop_welcome" }),
+    });
+    assert.equal(prevRes.status, 200);
+    const prevJson = await prevRes.json();
+    assert.ok(prevJson.html.includes("PASSO 1 OBRIGATÓRIO"));
+    assert.ok(prevJson.html.includes("CRIA-WKS7-"));
+
+    const testWsRes = await fetch(`${baseUrl}/api/admin/notifications/test-email`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: cookie },
+      body: JSON.stringify({ to: "teste.ws@exemplo.invalid", template: "workshop" }),
+    });
+    assert.equal(testWsRes.status, 200);
+    const lastSent = sentEmails[sentEmails.length - 1];
+    assert.ok(lastSent.subject.includes("CRIA-WKS7-TEST"));
+    assert.ok(lastSent.html.includes("https://chat.whatsapp.com/J2fNDU3R1FuAhbaFQrRCN5"));
+  });
 });

@@ -108,6 +108,11 @@ function normalizeUpgradesList(raw) {
   );
 }
 
+function normalizeEmailTemplate(raw) {
+  const val = String(raw || "").trim().toLowerCase();
+  return val === "workshop" || val === "default" ? val : "auto";
+}
+
 export function resolveRuleForExtraction(integration, rules = [], extracted = {}) {
   if (integration.delivery_mode === "direct") {
     return {
@@ -120,6 +125,7 @@ export function resolveRuleForExtraction(integration, rules = [], extracted = {}
         : parseJsonSafe(integration.fixed_upgrades_json, []),
       extraServersDelta: 0,
       durationDays: integration.fixed_duration_days ? Number(integration.fixed_duration_days) : null,
+      emailTemplate: normalizeEmailTemplate(integration.fixed_email_template ?? integration.fixedEmailTemplate),
       defaultAmountCents: 0,
       currency: "BRL",
       label: "Entrega Direta",
@@ -142,6 +148,7 @@ export function resolveRuleForExtraction(integration, rules = [], extracted = {}
         addUpgrades: normalizeUpgradesList(parseJsonSafe(exactProd.add_upgrades_json, exactProd.addUpgrades || [])),
         extraServersDelta: Number(exactProd.extra_servers_delta ?? exactProd.extraServersDelta ?? 0) || 0,
         durationDays: exactProd.duration_days ? Number(exactProd.duration_days) : null,
+        emailTemplate: normalizeEmailTemplate(exactProd.email_template ?? exactProd.emailTemplate),
         defaultAmountCents: Number(exactProd.default_amount_cents || 0),
         currency: String(exactProd.currency || "BRL").toUpperCase(),
         label: exactProd.label || exactProd.match_value,
@@ -170,6 +177,7 @@ export function resolveRuleForExtraction(integration, rules = [], extracted = {}
         addUpgrades: normalizeUpgradesList(parseJsonSafe(partialOffer.add_upgrades_json, partialOffer.addUpgrades || [])),
         extraServersDelta: Number(partialOffer.extra_servers_delta ?? partialOffer.extraServersDelta ?? 0) || 0,
         durationDays: partialOffer.duration_days ? Number(partialOffer.duration_days) : null,
+        emailTemplate: normalizeEmailTemplate(partialOffer.email_template ?? partialOffer.emailTemplate),
         defaultAmountCents: Number(partialOffer.default_amount_cents || 0),
         currency: String(partialOffer.currency || "BRL").toUpperCase(),
         label: partialOffer.label || partialOffer.match_value,
@@ -191,6 +199,7 @@ export function createIntegrationsWebhooksRouter(hub) {
         ...r,
         addUpgrades: normalizeUpgradesList(parseJsonSafe(r.add_upgrades_json, [])),
         extraServersDelta: Number(r.extra_servers_delta || 0),
+        emailTemplate: normalizeEmailTemplate(r.email_template),
       }));
   }
 
@@ -237,6 +246,7 @@ export function createIntegrationsWebhooksRouter(hub) {
       fixedPlanTier: row.fixed_plan_tier || "individual",
       fixedUpgrades,
       fixedDurationDays: row.fixed_duration_days || null,
+      fixedEmailTemplate: normalizeEmailTemplate(row.fixed_email_template),
       fieldMapping,
       hasMapping: Boolean(fieldMapping.email),
       sendEmail: Boolean(row.send_email),
@@ -336,6 +346,7 @@ export function createIntegrationsWebhooksRouter(hub) {
       const durationDays = Number.isInteger(Number(r?.durationDays ?? r?.duration_days)) && Number(r?.durationDays ?? r?.duration_days) > 0
         ? Number(r?.durationDays ?? r?.duration_days)
         : null;
+      const emailTemplate = normalizeEmailTemplate(r?.emailTemplate ?? r?.email_template);
       const defaultAmountCents = Math.max(0, Math.round(Number(r?.defaultAmountCents ?? r?.default_amount_cents ?? 0) || 0));
       const currency = String(r?.currency || "BRL").toUpperCase();
       const label = r?.label ? String(r.label).trim() : null;
@@ -349,6 +360,7 @@ export function createIntegrationsWebhooksRouter(hub) {
         JSON.stringify(upgrades),
         extraServersDelta,
         durationDays,
+        emailTemplate,
         defaultAmountCents,
         currency,
         label,
@@ -360,8 +372,8 @@ export function createIntegrationsWebhooksRouter(hub) {
     const stmt = hub.db.prepare(
       `INSERT INTO webhook_delivery_rules (
         id, integration_id, match_field, match_value, rule_action, plan_tier,
-        add_upgrades_json, extra_servers_delta, duration_days, default_amount_cents, currency, label, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+        add_upgrades_json, extra_servers_delta, duration_days, email_template, default_amount_cents, currency, label, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
     );
     for (const rowVals of parsedRows) {
       stmt.run(...rowVals, nowIso, nowIso);
@@ -581,6 +593,7 @@ export function createIntegrationsWebhooksRouter(hub) {
       sendEmail: Boolean(integration.send_email),
       sendWhatsApp: Boolean(integration.send_whatsapp) && Boolean(lic.customer_phone),
       eventType: lic._deliveryEventType || (extracted.eventAction === "renew" ? "subscription_renewed" : "license_issued"),
+      emailTemplate: rule.emailTemplate || "auto",
     });
 
     const deliveryKey = `${integration.id}:${txId}:${extracted.eventName || "approved"}`;
@@ -679,6 +692,7 @@ export function createIntegrationsWebhooksRouter(hub) {
       Number.isInteger(Number(body.fixedDurationDays)) && Number(body.fixedDurationDays) > 0
         ? Number(body.fixedDurationDays)
         : null;
+    const fixedEmailTemplate = normalizeEmailTemplate(body.fixedEmailTemplate ?? body.fixed_email_template);
     const mapping = normalizeMapping(body.fieldMapping || {}, platform);
     const sendEmail = body.sendEmail !== false ? 1 : 0;
     const sendWhatsapp = body.sendWhatsapp !== false ? 1 : 0;
@@ -696,9 +710,9 @@ export function createIntegrationsWebhooksRouter(hub) {
       .prepare(
         `INSERT INTO webhook_integrations (
           id, platform, name, slug, url_token, auth_mode, secret_setting_key,
-          delivery_mode, fixed_plan_tier, fixed_upgrades_json, fixed_duration_days,
+          delivery_mode, fixed_plan_tier, fixed_upgrades_json, fixed_duration_days, fixed_email_template,
           field_mapping_json, send_email, send_whatsapp, is_active, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
       )
       .run(
         id,
@@ -712,6 +726,7 @@ export function createIntegrationsWebhooksRouter(hub) {
         fixedPlanTier,
         JSON.stringify(fixedUpgrades),
         fixedDurationDays,
+        fixedEmailTemplate,
         JSON.stringify(mapping),
         sendEmail,
         sendWhatsapp,
@@ -772,6 +787,10 @@ export function createIntegrationsWebhooksRouter(hub) {
           ? Number(body.fixedDurationDays)
           : null
         : row.fixed_duration_days;
+    const nextFixedEmailTemplate =
+      body.fixedEmailTemplate !== undefined || body.fixed_email_template !== undefined
+        ? normalizeEmailTemplate(body.fixedEmailTemplate ?? body.fixed_email_template)
+        : normalizeEmailTemplate(row.fixed_email_template);
     const nextMapping =
       body.fieldMapping !== undefined
         ? JSON.stringify(normalizeMapping(body.fieldMapping, platform))
@@ -804,7 +823,7 @@ export function createIntegrationsWebhooksRouter(hub) {
       .prepare(
         `UPDATE webhook_integrations
          SET name = ?, auth_mode = ?, secret_setting_key = ?, delivery_mode = ?,
-             fixed_plan_tier = ?, fixed_upgrades_json = ?, fixed_duration_days = ?,
+             fixed_plan_tier = ?, fixed_upgrades_json = ?, fixed_duration_days = ?, fixed_email_template = ?,
              field_mapping_json = ?, send_email = ?, send_whatsapp = ?, is_active = ?, updated_at = ?
          WHERE id = ?;`,
       )
@@ -816,6 +835,7 @@ export function createIntegrationsWebhooksRouter(hub) {
         nextFixedPlan,
         nextFixedUpgrades,
         nextFixedDuration,
+        nextFixedEmailTemplate,
         nextMapping,
         nextSendEmail,
         nextSendWa,
@@ -898,11 +918,14 @@ export function createIntegrationsWebhooksRouter(hub) {
     const deliveryMode = req.body?.deliveryMode || row.delivery_mode;
     const fixedPlanTier = req.body?.fixedPlanTier || row.fixed_plan_tier;
     const fixedUpgrades = normalizeUpgradesList(req.body?.fixedUpgrades ?? parseJsonSafe(row.fixed_upgrades_json, []));
+    const fixedEmailTemplate = normalizeEmailTemplate(
+      req.body?.fixedEmailTemplate ?? req.body?.fixed_email_template ?? row.fixed_email_template,
+    );
     const rules = Array.isArray(req.body?.rules) ? req.body.rules : loadRules(row.id);
 
     const extracted = extractWithMapping(payload, mapping, platform);
     const ruleResolution = resolveRuleForExtraction(
-      { ...row, delivery_mode: deliveryMode, fixed_plan_tier: fixedPlanTier, fixedUpgrades },
+      { ...row, delivery_mode: deliveryMode, fixed_plan_tier: fixedPlanTier, fixedUpgrades, fixed_email_template: fixedEmailTemplate },
       rules,
       extracted,
     );
@@ -947,6 +970,7 @@ export function createIntegrationsWebhooksRouter(hub) {
       : 0;
     const durationDays =
       Number.isInteger(Number(body.durationDays)) && Number(body.durationDays) > 0 ? Number(body.durationDays) : null;
+    const emailTemplate = normalizeEmailTemplate(body.emailTemplate ?? body.email_template);
     const defaultAmountCents = Math.max(0, Math.round(Number(body.defaultAmountCents || 0) || 0));
 
     if (body.saveRule !== false) {
@@ -955,8 +979,8 @@ export function createIntegrationsWebhooksRouter(hub) {
         .prepare(
           `INSERT INTO webhook_delivery_rules (
             id, integration_id, match_field, match_value, rule_action, plan_tier,
-            add_upgrades_json, extra_servers_delta, duration_days, default_amount_cents, currency, label, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+            add_upgrades_json, extra_servers_delta, duration_days, email_template, default_amount_cents, currency, label, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
         )
         .run(
           `whr_${crypto.randomBytes(8).toString("hex")}`,
@@ -968,6 +992,7 @@ export function createIntegrationsWebhooksRouter(hub) {
           JSON.stringify(addUpgrades),
           extraServersDelta,
           durationDays,
+          emailTemplate,
           defaultAmountCents,
           String(body.currency || delivery.currency || "BRL").toUpperCase(),
           body.label ? String(body.label).trim() : matchValue,

@@ -7,6 +7,11 @@ const DEFAULT_DOWNLOAD_LINKS = {
 };
 
 const DEFAULT_SUPPORT_GROUP_LABEL = "Entrar no Grupo de Suporte";
+const DEFAULT_WORKSHOP_GROUP_URL = "https://chat.whatsapp.com/J2fNDU3R1FuAhbaFQrRCN5";
+const DEFAULT_WORKSHOP_GROUP_LABEL = "Entrar no Grupo VIP de Alunos no WhatsApp";
+const DEFAULT_WORKSHOP_FICHA_URL = "https://criativoos.com.br/ficha-do-negocio";
+const DEFAULT_WORKSHOP_EVENT_DATE = "Sábado, 05/12 · 09h00 às 13h15 (Ao Vivo)";
+const DEFAULT_WORKSHOP_SUBJECT = "🎟️ Inscrição Confirmada + Seu Passe de 7 Dias do Workshop CriativoOS!";
 
 function sanitizeSupportUrl(raw) {
   const val = String(raw || "").trim();
@@ -19,6 +24,23 @@ function sanitizeSupportUrl(raw) {
     return "";
   } catch {
     return "";
+  }
+}
+
+function formatDatePtBr(iso) {
+  if (!iso) return "";
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return "";
+  try {
+    return new Intl.DateTimeFormat("pt-BR", {
+      timeZone: "America/Sao_Paulo",
+      day: "2-digit",
+      month: "2-digit",
+      year: "numeric",
+    }).format(new Date(ms));
+  } catch {
+    const d = new Date(ms);
+    return `${String(d.getDate()).padStart(2, "0")}/${String(d.getMonth() + 1).padStart(2, "0")}/${d.getFullYear()}`;
   }
 }
 
@@ -52,12 +74,168 @@ function planLimitsText(license) {
     individual: "Licença Individual",
     agencia_10: "Licença Agência 10",
     agencia_ilimitada: "Licença Agência Ilimitada",
+    workshop_trial_7d: "Passe Workshop 7 Dias",
   };
   return {
     planName: license.plan_label || planMap[license.plan_tier] || license.plan_tier,
     servers,
     machines,
   };
+}
+
+function buildWorkshopWelcomeEmail({
+  license,
+  meta,
+  firstName,
+  downloadLinks,
+  cleanPainelUrl,
+  deliveryPageUrl,
+  expiresBr,
+  workshopConfig = {},
+}) {
+  const wsGroupUrl = sanitizeSupportUrl(workshopConfig.groupUrl) || DEFAULT_WORKSHOP_GROUP_URL;
+  const wsGroupLabel = String(workshopConfig.groupLabel || "").trim() || DEFAULT_WORKSHOP_GROUP_LABEL;
+  const wsFichaUrl = sanitizeSupportUrl(workshopConfig.fichaUrl) || DEFAULT_WORKSHOP_FICHA_URL;
+  const wsEventDate = String(workshopConfig.eventDate || "").trim() || DEFAULT_WORKSHOP_EVENT_DATE;
+  const wsSubjectBase = String(workshopConfig.subject || "").trim() || DEFAULT_WORKSHOP_SUBJECT;
+  const validityLabel = expiresBr ? `Válido até ${expiresBr} (7 dias)` : "Passe Trial de 7 dias";
+
+  const subject = `${wsSubjectBase} (${license.license_key})`;
+
+  const html = `<!doctype html>
+<html lang="pt-BR">
+<body style="margin:0;padding:0;background:#07080C;color:#f3f4f6;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Arial,sans-serif;">
+  <table width="100%" cellpadding="0" cellspacing="0" style="background:#07080C;padding:32px 16px;">
+    <tr>
+      <td align="center">
+        <table width="620" cellpadding="0" cellspacing="0" style="max-width:620px;width:100%;background:#11141d;border:1px solid #262c3d;border-radius:18px;overflow:hidden;">
+          <tr>
+            <td style="padding:28px 32px;border-bottom:1px solid #232836;background:linear-gradient(135deg,#13190f 0%,#0f1322 100%);">
+              <div style="display:inline-block;background:#B9FC01;color:#050608;font-size:11px;font-weight:800;letter-spacing:1.1px;text-transform:uppercase;padding:4px 10px;border-radius:999px;">WORKSHOP CRIATIVOOS · PASSE TRIAL 7 DIAS</div>
+              <h1 style="margin:12px 0 6px 0;font-size:23px;line-height:1.25;color:#ffffff;">Olá, ${escapeHtml(firstName)}! Seu ingresso e seu Passe de 7 Dias estão liberados</h1>
+              <p style="margin:0;font-size:14px;color:#cbd5e1;">📅 <strong>${escapeHtml(wsEventDate)}</strong> · Faça os 3 passos abaixo antes do início para chegar com tudo rodando!</p>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:28px 32px;">
+              <!-- Passo 1: Grupo VIP -->
+              <div style="background:#0e1d16;border:1px solid #1f6b48;border-radius:14px;padding:18px 20px;margin-bottom:20px;text-align:center;">
+                <div style="font-size:11.5px;font-weight:800;letter-spacing:0.8px;text-transform:uppercase;color:#34d399;">PASSO 1 OBRIGATÓRIO · ACESSO AO LINK DA SALA</div>
+                <div style="font-size:15px;font-weight:700;color:#ffffff;margin:6px 0 4px 0;">Entre agora no Grupo VIP Fechado dos Alunos</div>
+                <div style="font-size:13px;color:#cbd5e1;margin-bottom:14px;">É exclusivamente lá que vamos liberar o link da sala ao vivo no sábado às 08h45, o Guia do Aluno e o suporte.</div>
+                <a href="${escapeHtml(wsGroupUrl)}" style="display:inline-block;background:#25D366;color:#051b0e;text-decoration:none;font-weight:800;font-size:14px;padding:12px 24px;border-radius:10px;">
+                  ${escapeHtml(wsGroupLabel)} →
+                </a>
+              </div>
+
+              <!-- Credenciais do Passe 7 Dias -->
+              <div style="background:#0b0d14;border:1px solid #2b3245;border-radius:14px;padding:20px;margin-bottom:20px;">
+                <div style="font-size:11.5px;font-weight:700;text-transform:uppercase;letter-spacing:0.8px;color:#B9FC01;margin-bottom:8px;">SUAS CREDENCIAIS DO PASSE WORKSHOP (7 DIAS)</div>
+                <div style="font-size:12px;color:#9ca3af;margin-bottom:3px;">E-mail de ativação (guarde este mesmo e-mail):</div>
+                <div style="font-size:15px;font-weight:700;color:#ffffff;margin-bottom:14px;">${escapeHtml(license.customer_email)}</div>
+
+                <div style="font-size:12px;color:#9ca3af;margin-bottom:6px;">Sua Chave Trial do Workshop:</div>
+                <div style="background:#171c28;border:1px dashed #B9FC01;border-radius:10px;padding:12px 16px;font-family:'JetBrains Mono',Consolas,monospace;font-size:18px;font-weight:800;color:#B9FC01;letter-spacing:1.2px;text-align:center;">
+                  ${escapeHtml(license.license_key)}
+                </div>
+
+                <table width="100%" cellpadding="0" cellspacing="0" style="margin-top:16px;font-size:13px;color:#d1d5db;">
+                  <tr>
+                    <td style="padding:4px 0;color:#9ca3af;">Plano liberado:</td>
+                    <td align="right" style="padding:4px 0;font-weight:700;color:#B9FC01;">${escapeHtml(meta.planName)}</td>
+                  </tr>
+                  <tr>
+                    <td style="padding:4px 0;color:#9ca3af;">Validade do passe:</td>
+                    <td align="right" style="padding:4px 0;font-weight:700;color:#fbbf24;">${escapeHtml(validityLabel)}</td>
+                  </tr>
+                  <tr>
+                    <td style="padding:4px 0;color:#9ca3af;">Capacidade:</td>
+                    <td align="right" style="padding:4px 0;font-weight:600;">${escapeHtml(meta.servers)} · ${escapeHtml(meta.machines)}</td>
+                  </tr>
+                  <tr>
+                    <td style="padding:4px 0;color:#9ca3af;">Módulos ativos:</td>
+                    <td align="right" style="padding:4px 0;font-weight:600;color:#38bdf8;">9 Criativos Base + Agentes + WhatsApp</td>
+                  </tr>
+                </table>
+
+                <div style="margin-top:14px;padding:10px 12px;border-radius:9px;background:#161b26;border-left:3px solid #B9FC01;font-size:12px;line-height:1.5;color:#cbd5e1;">
+                  <strong style="color:#ffffff;">Upgrade sem perder nada:</strong> Se no sábado você decidir migrar para a licença definitiva/vitalícia usando este <strong>mesmo e-mail</strong>, sua chave atualiza na hora preservando sua Ficha, agentes e marcas criadas!
+                </div>
+              </div>
+
+              <!-- Passo 2: Ficha do Negócio -->
+              <div style="background:#0f1426;border:1px solid #263f8c;border-radius:14px;padding:18px 20px;margin-bottom:20px;">
+                <div style="font-size:11.5px;font-weight:800;text-transform:uppercase;letter-spacing:0.8px;color:#93c5fd;">PASSO 2 · ANTES DA AULA (LEVA 10 MINUTOS)</div>
+                <div style="font-size:15px;font-weight:700;color:#ffffff;margin:5px 0 6px 0;">Preencha a Ficha Estratégica do Negócio &amp; gere seu Dossiê PDF</div>
+                <p style="margin:0 0 12px 0;font-size:13px;line-height:1.55;color:#cbd5e1;">Vamos importar esse PDF ao vivo no Bloco 3 para criar sua campanha e aprovar pelo WhatsApp. Deixe também <strong>3 a 5 fotos reais + logotipo</strong> separados em uma pasta no PC.</p>
+                <a href="${escapeHtml(wsFichaUrl)}" style="display:inline-block;background:#B9FC01;color:#050608;text-decoration:none;font-weight:800;font-size:13.5px;padding:11px 20px;border-radius:10px;">
+                  Preencher Minha Ficha do Negócio (PDF) →
+                </a>
+              </div>
+
+              <!-- Passo 3: Instalação -->
+              <h2 style="margin:0 0 10px 0;font-size:15px;color:#ffffff;">Passo 3 · Instale o CriativoOS no seu computador</h2>
+              <p style="margin:0 0 12px 0;font-size:13px;color:#9ca3af;">No primeiro acesso, você pode escolher uma das <strong>10 IAs gratuitas já inclusas</strong> (não precisa cadastrar cartão em dólar).</p>
+              <table width="100%" cellpadding="0" cellspacing="6" style="margin-bottom:16px;">
+                <tr>
+                  <td align="center" style="background:#1e2330;border:1px solid #2e3547;border-radius:10px;padding:10px;">
+                    <a href="${escapeHtml(downloadLinks.windows)}" style="color:#ffffff;text-decoration:none;font-size:13px;font-weight:600;display:block;">🪟 Windows (.exe)</a>
+                  </td>
+                  <td align="center" style="background:#1e2330;border:1px solid #2e3547;border-radius:10px;padding:10px;">
+                    <a href="${escapeHtml(downloadLinks.macos)}" style="color:#ffffff;text-decoration:none;font-size:13px;font-weight:600;display:block;">🍏 macOS (.dmg)</a>
+                  </td>
+                  <td align="center" style="background:#1e2330;border:1px solid #2e3547;border-radius:10px;padding:10px;">
+                    <a href="${escapeHtml(downloadLinks.linux)}" style="color:#ffffff;text-decoration:none;font-size:13px;font-weight:600;display:block;">🐧 Linux (.AppImage)</a>
+                  </td>
+                </tr>
+              </table>
+
+              ${
+                deliveryPageUrl
+                  ? `<div style="margin-top:8px;text-align:center;">
+                      <a href="${escapeHtml(deliveryPageUrl)}" style="color:#B9FC01;font-size:13px;font-weight:700;text-decoration:underline;">
+                        Ou abrir Minha Central de Entrega Completa →
+                      </a>
+                    </div>`
+                  : ""
+              }
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:18px 32px;background:#0b0d14;border-top:1px solid #232836;font-size:12px;color:#6b7280;text-align:center;">
+              Workshop CriativoOS · Nos vemos ao vivo! · ${escapeHtml(cleanPainelUrl)}
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`;
+
+  const text = [
+    `Olá, ${firstName}! Seu ingresso e seu Passe de 7 Dias do Workshop CriativoOS estão liberados.`,
+    `Data: ${wsEventDate}`,
+    "",
+    `PASSO 1 (OBRIGATÓRIO) · Entre no Grupo VIP Fechado dos Alunos (onde liberamos o link da sala):`,
+    `${wsGroupLabel}: ${wsGroupUrl}`,
+    "",
+    "SUAS CREDENCIAIS DO PASSE 7 DIAS:",
+    `E-mail de ativação: ${license.customer_email}`,
+    `Chave Trial: ${license.license_key}`,
+    `Plano: ${meta.planName} (${validityLabel} · ${meta.servers} · ${meta.machines})`,
+    "",
+    "PASSO 2 · Preencha sua Ficha Estratégica do Negócio (gera PDF executivo):",
+    wsFichaUrl,
+    "",
+    "PASSO 3 · Downloads oficiais do CriativoOS:",
+    `- Windows: ${downloadLinks.windows}`,
+    `- macOS: ${downloadLinks.macos}`,
+    `- Linux: ${downloadLinks.linux}`,
+    ...(deliveryPageUrl ? ["", `Portal de entrega: ${deliveryPageUrl}`] : []),
+  ].join("\n");
+
+  return { subject, html, text };
 }
 
 export function buildLicenseEmailPayload({
@@ -67,6 +245,8 @@ export function buildLicenseEmailPayload({
   eventType = "license_issued",
   supportGroupUrl = "",
   supportGroupLabel = DEFAULT_SUPPORT_GROUP_LABEL,
+  emailTemplate = "auto",
+  workshopConfig = {},
 }) {
   const meta = planLimitsText(license);
   const firstName = String(license.customer_name || "").trim().split(/\s+/)[0] || "criador(a)";
@@ -75,6 +255,29 @@ export function buildLicenseEmailPayload({
   const deliveryPageUrl = license.delivery_token ? `${cleanPainelUrl}/entrega/${license.delivery_token}` : null;
   const cleanSupportUrl = sanitizeSupportUrl(supportGroupUrl);
   const cleanSupportLabel = String(supportGroupLabel || "").trim() || DEFAULT_SUPPORT_GROUP_LABEL;
+  const expiresBr = formatDatePtBr(license.expires_at);
+  const normalizedTemplate = ["workshop", "default", "auto"].includes(String(emailTemplate || "").toLowerCase())
+    ? String(emailTemplate).toLowerCase()
+    : "auto";
+
+  const useWorkshopTemplate =
+    eventType === "workshop_welcome" ||
+    (eventType === "license_issued" &&
+      (normalizedTemplate === "workshop" ||
+        (normalizedTemplate === "auto" && license?.plan_tier === "workshop_trial_7d")));
+
+  if (useWorkshopTemplate) {
+    return buildWorkshopWelcomeEmail({
+      license,
+      meta,
+      firstName,
+      downloadLinks,
+      cleanPainelUrl,
+      deliveryPageUrl,
+      expiresBr,
+      workshopConfig,
+    });
+  }
 
   const eventHeaderMap = {
     license_issued: {
@@ -155,6 +358,13 @@ export function buildLicenseEmailPayload({
                     upgrades.length > 0
                       ? `<tr><td style="padding:4px 0;color:#9ca3af;">Upgrades incluídos:</td><td align="right" style="padding:4px 0;font-weight:600;color:#38bdf8;">${escapeHtml(upgrades.join(", ").toUpperCase())}</td></tr>`
                       : ""
+                  }
+                  ${
+                    expiresBr
+                      ? `<tr><td style="padding:4px 0;color:#9ca3af;">Validade:</td><td align="right" style="padding:4px 0;font-weight:600;color:#fbbf24;">até ${escapeHtml(expiresBr)}</td></tr>`
+                      : eventType === "plan_migrated"
+                        ? `<tr><td style="padding:4px 0;color:#9ca3af;">Acesso:</td><td align="right" style="padding:4px 0;font-weight:700;color:#B9FC01;">Vitalício / Sem expiração</td></tr>`
+                        : ""
                   }
                 </table>
               </div>
@@ -287,6 +497,26 @@ export function createEmailDispatcher({
         String(
           vault.getSetting("support_group_label", process.env.SUPPORT_GROUP_LABEL || DEFAULT_SUPPORT_GROUP_LABEL),
         ).trim() || DEFAULT_SUPPORT_GROUP_LABEL,
+      workshopGroupUrl:
+        sanitizeSupportUrl(
+          vault.getSetting("workshop_group_url", process.env.WORKSHOP_GROUP_URL || DEFAULT_WORKSHOP_GROUP_URL),
+        ) || DEFAULT_WORKSHOP_GROUP_URL,
+      workshopGroupLabel:
+        String(
+          vault.getSetting("workshop_group_label", process.env.WORKSHOP_GROUP_LABEL || DEFAULT_WORKSHOP_GROUP_LABEL),
+        ).trim() || DEFAULT_WORKSHOP_GROUP_LABEL,
+      workshopFichaUrl:
+        sanitizeSupportUrl(
+          vault.getSetting("workshop_ficha_url", process.env.WORKSHOP_FICHA_URL || DEFAULT_WORKSHOP_FICHA_URL),
+        ) || DEFAULT_WORKSHOP_FICHA_URL,
+      workshopEventDate:
+        String(
+          vault.getSetting("workshop_event_date", process.env.WORKSHOP_EVENT_DATE || DEFAULT_WORKSHOP_EVENT_DATE),
+        ).trim() || DEFAULT_WORKSHOP_EVENT_DATE,
+      workshopSubject:
+        String(
+          vault.getSetting("workshop_subject", process.env.WORKSHOP_EMAIL_SUBJECT || DEFAULT_WORKSHOP_SUBJECT),
+        ).trim() || DEFAULT_WORKSHOP_SUBJECT,
       painelUrl: process.env.PAINEL_PUBLIC_URL || "https://painel.criativoaistudio.com.br",
     };
   }
@@ -307,6 +537,11 @@ export function createEmailDispatcher({
       downloadLinks: cfg.downloadLinks,
       supportGroupUrl: cfg.supportGroupUrl,
       supportGroupLabel: cfg.supportGroupLabel,
+      workshopGroupUrl: cfg.workshopGroupUrl,
+      workshopGroupLabel: cfg.workshopGroupLabel,
+      workshopFichaUrl: cfg.workshopFichaUrl,
+      workshopEventDate: cfg.workshopEventDate,
+      workshopSubject: cfg.workshopSubject,
     };
   }
 
@@ -336,10 +571,40 @@ export function createEmailDispatcher({
     if (input.supportGroupLabel !== undefined) {
       vault.setSetting("support_group_label", String(input.supportGroupLabel || "").trim() || DEFAULT_SUPPORT_GROUP_LABEL);
     }
+    if (input.workshopGroupUrl !== undefined) {
+      vault.setSetting(
+        "workshop_group_url",
+        sanitizeSupportUrl(input.workshopGroupUrl) || DEFAULT_WORKSHOP_GROUP_URL,
+      );
+    }
+    if (input.workshopGroupLabel !== undefined) {
+      vault.setSetting(
+        "workshop_group_label",
+        String(input.workshopGroupLabel || "").trim() || DEFAULT_WORKSHOP_GROUP_LABEL,
+      );
+    }
+    if (input.workshopFichaUrl !== undefined) {
+      vault.setSetting(
+        "workshop_ficha_url",
+        sanitizeSupportUrl(input.workshopFichaUrl) || DEFAULT_WORKSHOP_FICHA_URL,
+      );
+    }
+    if (input.workshopEventDate !== undefined) {
+      vault.setSetting(
+        "workshop_event_date",
+        String(input.workshopEventDate || "").trim() || DEFAULT_WORKSHOP_EVENT_DATE,
+      );
+    }
+    if (input.workshopSubject !== undefined) {
+      vault.setSetting(
+        "workshop_subject",
+        String(input.workshopSubject || "").trim() || DEFAULT_WORKSHOP_SUBJECT,
+      );
+    }
     return getPublicConfig();
   }
 
-  async function sendLicenseEmail(license, { eventType = "license_issued" } = {}) {
+  async function sendLicenseEmail(license, { eventType = "license_issued", emailTemplate = "auto" } = {}) {
     const cfg = getConfig();
     const toEmail = String(license.customer_email || "").trim();
     if (!toEmail) {
@@ -364,6 +629,14 @@ export function createEmailDispatcher({
       eventType,
       supportGroupUrl: cfg.supportGroupUrl,
       supportGroupLabel: cfg.supportGroupLabel,
+      emailTemplate,
+      workshopConfig: {
+        groupUrl: cfg.workshopGroupUrl,
+        groupLabel: cfg.workshopGroupLabel,
+        fichaUrl: cfg.workshopFichaUrl,
+        eventDate: cfg.workshopEventDate,
+        subject: cfg.workshopSubject,
+      },
     });
     const fromHeader = cfg.fromName ? `"${cfg.fromName}" <${cfg.fromEmail}>` : cfg.fromEmail;
 
@@ -436,7 +709,25 @@ export function createEmailDispatcher({
     }
   }
 
-  async function sendTestEmail(toEmail) {
+  async function sendTestEmail(toEmail, { template = "default" } = {}) {
+    if (template === "workshop") {
+      return sendLicenseEmail(
+        {
+          id: "lic_test_workshop",
+          license_key: "CRIA-WKS7-TEST-0000-1234",
+          customer_email: toEmail,
+          customer_name: "Aluno Workshop",
+          plan_tier: "workshop_trial_7d",
+          plan_label: "Passe Workshop 7 Dias",
+          max_servers: 2,
+          max_machines: 2,
+          upgrades: [],
+          expires_at: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
+        },
+        { eventType: "workshop_welcome", emailTemplate: "workshop" },
+      );
+    }
+
     return sendLicenseEmail({
       id: "lic_test_email",
       license_key: "CRIA-IND-TEST-0000-1234",

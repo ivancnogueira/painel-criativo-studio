@@ -483,16 +483,47 @@ export function ensureSchemaAndMigrations(db) {
     CREATE INDEX IF NOT EXISTS idx_license_key_aliases_license ON license_key_aliases(license_id, migrated_at DESC);
   `);
 
+  ensureColumns(db, "custom_plans", [
+    { name: "default_duration_days", definition: "INTEGER" },
+  ]);
+
+  ensureColumns(db, "webhook_integrations", [
+    { name: "fixed_email_template", definition: "TEXT NOT NULL DEFAULT 'auto'" },
+  ]);
+
+  ensureColumns(db, "webhook_delivery_rules", [
+    { name: "email_template", definition: "TEXT NOT NULL DEFAULT 'auto'" },
+  ]);
+
   const nowSeed = new Date().toISOString();
   const seedStmt = db.prepare(
     `INSERT OR IGNORE INTO custom_plans (
        slug, nome_exibicao, prefix, max_servers, max_machines,
-       default_upgrades_json, default_price_cents, sort_order, is_system, is_active, description, created_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, '[]', 0, ?, 1, 1, ?, ?, ?);`,
+       default_upgrades_json, default_price_cents, default_duration_days, sort_order, is_system, is_active, description, created_at, updated_at
+     ) VALUES (?, ?, ?, ?, ?, '[]', 0, NULL, ?, 1, 1, ?, ?, ?);`,
   );
   seedStmt.run("individual", "Licença Individual", "IND", 2, 2, 10, "Plano base individual com até 2 servidores/marcas.", nowSeed, nowSeed);
   seedStmt.run("agencia_10", "Licença Agência 10", "AG10", 10, 3, 20, "Plano para agências com até 10 servidores/marcas.", nowSeed, nowSeed);
   seedStmt.run("agencia_ilimitada", "Licença Agência Ilimitada", "AGIL", -1, 5, 30, "Plano com servidores/marcas ilimitados.", nowSeed, nowSeed);
+
+  db.prepare(
+    `INSERT OR IGNORE INTO custom_plans (
+       slug, nome_exibicao, prefix, max_servers, max_machines,
+       default_upgrades_json, default_price_cents, default_duration_days, sort_order, is_system, is_active, description, created_at, updated_at
+     ) VALUES (?, ?, ?, ?, ?, '[]', ?, ?, ?, 0, 1, ?, ?, ?);`,
+  ).run(
+    "workshop_trial_7d",
+    "Passe Workshop 7 Dias",
+    "WKS7",
+    2,
+    2,
+    990,
+    7,
+    5,
+    "Passe Trial de 7 dias do Workshop CriativoOS (9 Criativos Base · upgrade automático no mesmo e-mail).",
+    nowSeed,
+    nowSeed,
+  );
 
   // Migra plan_catalog_overrides legado de painel_settings apenas uma vez
   const overridesMigrated = db

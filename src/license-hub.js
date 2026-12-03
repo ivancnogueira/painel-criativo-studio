@@ -534,6 +534,11 @@ export function createLicenseHub(options = {}) {
 
   function rowToPlan(row) {
     if (!row) return null;
+    const rawDuration = row.default_duration_days;
+    const defaultDurationDays =
+      rawDuration !== null && rawDuration !== undefined && rawDuration !== "" && Number(rawDuration) > 0
+        ? Math.round(Number(rawDuration))
+        : null;
     return {
       slug: row.slug,
       plan_tier: row.slug,
@@ -543,6 +548,7 @@ export function createLicenseHub(options = {}) {
       max_machines: Math.max(1, Number(row.max_machines) || 1),
       default_upgrades: parseUpgradesJson(row.default_upgrades_json),
       default_price_cents: Math.max(0, Math.round(Number(row.default_price_cents) || 0)),
+      default_duration_days: defaultDurationDays,
       sort_order: Number.isFinite(Number(row.sort_order)) ? Number(row.sort_order) : 100,
       is_system: Number(row.is_system) === 1,
       is_active: Number(row.is_active) !== 0,
@@ -577,6 +583,7 @@ export function createLicenseHub(options = {}) {
           slug: tier,
           default_upgrades: [],
           default_price_cents: 0,
+          default_duration_days: null,
           sort_order: PLAN_RANK[tier] ? PLAN_RANK[tier] * 10 : 100,
           is_system: true,
           is_active: true,
@@ -597,6 +604,16 @@ export function createLicenseHub(options = {}) {
     const n = Number(raw);
     if (!Number.isInteger(n) || (n !== -1 && n < 1)) {
       throw makePlanError(400, "invalid_max_servers", "Limite de servidores deve ser -1 (ilimitado) ou inteiro >= 1.");
+    }
+    return n;
+  }
+
+  function parsePlanDefaultDuration(raw, fallback = null) {
+    if (raw === undefined) return fallback;
+    if (raw === null || raw === "" || Number(raw) === 0) return null;
+    const n = Number(raw);
+    if (!Number.isInteger(n) || n < 1) {
+      throw makePlanError(400, "invalid_duration_days", "Validade padrão (dias) deve ser vazia (vitalício) ou inteiro >= 1.");
     }
     return n;
   }
@@ -629,6 +646,7 @@ export function createLicenseHub(options = {}) {
     }
     const defaultUpgrades = normalizeUpgrades(input.default_upgrades ?? input.upgrades ?? []);
     const defaultPriceCents = Math.max(0, Math.round(Number(input.default_price_cents || 0)));
+    const defaultDurationDays = parsePlanDefaultDuration(input.default_duration_days, null);
     const sortOrder = Number.isInteger(Number(input.sort_order)) ? Number(input.sort_order) : 100;
     const isActive = input.is_active === false || input.is_active === 0 ? 0 : 1;
     const description = input.description !== undefined && input.description !== null ? String(input.description).trim() : null;
@@ -637,8 +655,8 @@ export function createLicenseHub(options = {}) {
     db.prepare(
       `INSERT INTO custom_plans (
          slug, nome_exibicao, prefix, max_servers, max_machines,
-         default_upgrades_json, default_price_cents, sort_order, is_system, is_active, description, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?);`,
+         default_upgrades_json, default_price_cents, default_duration_days, sort_order, is_system, is_active, description, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?);`,
     ).run(
       slug,
       nome,
@@ -647,6 +665,7 @@ export function createLicenseHub(options = {}) {
       maxMachines,
       JSON.stringify(defaultUpgrades),
       defaultPriceCents,
+      defaultDurationDays,
       sortOrder,
       isActive,
       description,
@@ -694,6 +713,7 @@ export function createLicenseHub(options = {}) {
       patch.default_price_cents !== undefined
         ? Math.max(0, Math.round(Number(patch.default_price_cents) || 0))
         : existing.default_price_cents;
+    const defaultDurationDays = parsePlanDefaultDuration(patch.default_duration_days, existing.default_duration_days ?? null);
     const sortOrder =
       patch.sort_order !== undefined && Number.isInteger(Number(patch.sort_order))
         ? Number(patch.sort_order)
@@ -711,7 +731,7 @@ export function createLicenseHub(options = {}) {
     db.prepare(
       `UPDATE custom_plans
        SET nome_exibicao = ?, prefix = ?, max_servers = ?, max_machines = ?,
-           default_upgrades_json = ?, default_price_cents = ?, sort_order = ?,
+           default_upgrades_json = ?, default_price_cents = ?, default_duration_days = ?, sort_order = ?,
            is_active = ?, description = ?, updated_at = ?
        WHERE slug = ?;`,
     ).run(
@@ -721,6 +741,7 @@ export function createLicenseHub(options = {}) {
       maxMachines,
       JSON.stringify(defaultUpgrades),
       defaultPriceCents,
+      defaultDurationDays,
       sortOrder,
       isActive,
       description,
@@ -774,6 +795,7 @@ export function createLicenseHub(options = {}) {
           max_machines: src.max_machines ?? current[slug].max_machines,
           default_upgrades: src.default_upgrades ?? src.upgrades ?? current[slug].default_upgrades,
           default_price_cents: src.default_price_cents ?? current[slug].default_price_cents,
+          default_duration_days: src.default_duration_days !== undefined ? src.default_duration_days : current[slug].default_duration_days,
           sort_order: src.sort_order ?? current[slug].sort_order,
           description: src.description ?? current[slug].description,
           is_active: src.is_active ?? current[slug].is_active,
@@ -885,6 +907,17 @@ export function createLicenseHub(options = {}) {
     const safeProvider = sourceProvider || (provider === "admin" ? "manual" : provider) || "manual";
     const simInt = isSimulated ? 1 : 0;
     const shouldForceNew = Boolean(forceNew) || ruleAction === "create_new_license";
+    const explicitDays = Number(durationDays);
+    const planDefaultDays = Number(planMeta?.default_duration_days);
+    const effectiveDurationDays =
+      Number.isFinite(explicitDays) && explicitDays > 0
+        ? explicitDays
+        : (ruleAction === "grant_plan" || ruleAction === "create_new_license") &&
+            !isRenewal &&
+            Number.isFinite(planDefaultDays) &&
+            planDefaultDays > 0
+          ? planDefaultDays
+          : null;
 
     const existing = shouldForceNew
       ? null
@@ -905,7 +938,7 @@ export function createLicenseHub(options = {}) {
         ruleAction !== "upgrade_lifetime" &&
         ruleAction !== "add_extra_servers" &&
         incomingPlanSort < existingPlanSort;
-      const nextExpiresAt = resolveExpiresAt(existing.expires_at, expiresAt, durationDays, {
+      const nextExpiresAt = resolveExpiresAt(existing.expires_at, expiresAt, effectiveDurationDays, {
         hasExisting: true,
         ruleAction,
         isRenewal,
@@ -1062,7 +1095,7 @@ export function createLicenseHub(options = {}) {
     const id = `lic_${crypto.randomUUID().replaceAll("-", "").slice(0, 16)}`;
     const licenseKey = generateUniqueLicenseKey(safePlan, catalog);
     const deliveryToken = crypto.randomBytes(16).toString("hex");
-    const initialExpiresAt = resolveExpiresAt(null, expiresAt, durationDays, {
+    const initialExpiresAt = resolveExpiresAt(null, expiresAt, effectiveDurationDays, {
       hasExisting: false,
       ruleAction,
       isRenewal,
@@ -1316,7 +1349,7 @@ export function createLicenseHub(options = {}) {
     }
   }
 
-  function enqueueNotificationRetry({ license, channel, recipient, eventType, errorDetail }) {
+  function enqueueNotificationRetry({ license, channel, recipient, eventType, emailTemplate = "auto", errorDetail }) {
     const now = Date.now();
     const nextRetry = new Date(now + RETRY_BACKOFF_MINUTES[0] * 60 * 1000).toISOString();
     const nowIso = new Date(now).toISOString();
@@ -1332,7 +1365,12 @@ export function createLicenseHub(options = {}) {
       channel,
       eventType || "license_issued",
       String(recipient || ""),
-      JSON.stringify({ licenseKey: license.license_key, customerEmail: license.customer_email, customerPhone: license.customer_phone }),
+      JSON.stringify({
+        licenseKey: license.license_key,
+        customerEmail: license.customer_email,
+        customerPhone: license.customer_phone,
+        emailTemplate: emailTemplate || "auto",
+      }),
       nextRetry,
       String(errorDetail || "").slice(0, 500),
       nowIso,
@@ -1362,18 +1400,23 @@ export function createLicenseHub(options = {}) {
 
   async function dispatchLicenseNotifications(
     license,
-    { sendEmail = true, sendWhatsApp = true, eventType = "license_issued", enqueueOnFailure = true } = {},
+    { sendEmail = true, sendWhatsApp = true, eventType = "license_issued", emailTemplate = "auto", enqueueOnFailure = true } = {},
   ) {
     const effectiveEventType = license._deliveryEventType || eventType;
+    const effectiveEmailTemplate = license._emailTemplate || emailTemplate || "auto";
     const results = { email: null, whatsapp: null };
     if (sendEmail && license.customer_email) {
-      results.email = await emailDispatcher.sendLicenseEmail(license, { eventType: effectiveEventType });
+      results.email = await emailDispatcher.sendLicenseEmail(license, {
+        eventType: effectiveEventType,
+        emailTemplate: effectiveEmailTemplate,
+      });
       if (enqueueOnFailure && results.email?.status === "error") {
         enqueueNotificationRetry({
           license,
           channel: "email",
           recipient: license.customer_email,
           eventType: effectiveEventType,
+          emailTemplate: effectiveEmailTemplate,
           errorDetail: results.email.error,
         });
       }
@@ -1414,10 +1457,19 @@ export function createLicenseHub(options = {}) {
         summary.failed += 1;
         continue;
       }
+      let queuedMeta = {};
+      try {
+        queuedMeta = JSON.parse(item.payload_json || "{}");
+      } catch {
+        queuedMeta = {};
+      }
       const res =
         item.channel === "whatsapp"
           ? await whatsappDispatcher.sendLicenseWhatsApp(lic, { eventType: item.event_type })
-          : await emailDispatcher.sendLicenseEmail(lic, { eventType: item.event_type });
+          : await emailDispatcher.sendLicenseEmail(lic, {
+              eventType: item.event_type,
+              emailTemplate: queuedMeta.emailTemplate || "auto",
+            });
 
       updateLicenseDeliveryStatus(lic.id, { [item.channel]: res });
 

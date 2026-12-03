@@ -133,6 +133,37 @@ registerView("messaging", {
                 </div>
                 <p class="muted" style="margin:-4px 0 4px;font-size:12px;">Quando preenchido, o botão do grupo aparece automaticamente nos e-mails de licença e no Portal de Entrega.</p>
 
+                <details class="details-box" open>
+                  <summary>E-mail Exclusivo do Workshop (Passe 7 Dias · workshop_trial_7d)</summary>
+                  <div class="form-stack">
+                    <label class="field">
+                      <span>Assunto do E-mail do Workshop</span>
+                      <input type="text" id="em-ws-subject" value="${escapeHtml(curEm.workshopSubject || "🎟️ Inscrição Confirmada + Seu Passe de 7 Dias do Workshop CriativoOS!")}" />
+                    </label>
+                    <div class="grid-2">
+                      <label class="field">
+                        <span>Data / Horário exibido no E-mail</span>
+                        <input type="text" id="em-ws-event-date" value="${escapeHtml(curEm.workshopEventDate || "Sábado, 05/12 · 09h00 às 13h15 (Ao Vivo)")}" />
+                      </label>
+                      <label class="field">
+                        <span>URL da Ficha do Negócio</span>
+                        <input type="url" id="em-ws-ficha-url" value="${escapeHtml(curEm.workshopFichaUrl || "https://criativoos.com.br/ficha-do-negocio")}" />
+                      </label>
+                    </div>
+                    <div class="grid-2">
+                      <label class="field">
+                        <span>Link do Grupo VIP Fechado (WhatsApp)</span>
+                        <input type="url" id="em-ws-group-url" value="${escapeHtml(curEm.workshopGroupUrl || "https://chat.whatsapp.com/J2fNDU3R1FuAhbaFQrRCN5")}" />
+                      </label>
+                      <label class="field">
+                        <span>Texto do Botão do Grupo VIP</span>
+                        <input type="text" id="em-ws-group-label" value="${escapeHtml(curEm.workshopGroupLabel || "Entrar no Grupo VIP de Alunos no WhatsApp")}" />
+                      </label>
+                    </div>
+                    <p class="muted" style="margin:0;font-size:12px;">Enviado automaticamente para compras do plano <strong>Passe Workshop 7 Dias</strong> ou regras de webhook marcadas com o template Workshop.</p>
+                  </div>
+                </details>
+
                 <details class="details-box">
                   <summary>Links de Download nos E-mails (${curEm.useManualDownloadLinks ? "Override Manual Ativo" : "Automático via Releases"})</summary>
                   <div class="form-stack">
@@ -155,7 +186,8 @@ registerView("messaging", {
                   ? `<hr class="divider" />
                      <div class="toolbar-row">
                        <input type="email" id="em-test-to" class="toolbar-search" placeholder="teste@exemplo.invalid" />
-                       <button type="button" class="btn btn-secondary" id="btn-test-email">Enviar E-mail Teste</button>
+                       <button type="button" class="btn btn-secondary" id="btn-test-email">Enviar Teste Padrão</button>
+                       <button type="button" class="btn btn-secondary" id="btn-test-email-workshop">Testar E-mail Workshop</button>
                      </div>`
                   : ""
               }
@@ -314,32 +346,46 @@ registerView("messaging", {
       root.querySelector("#btn-preview-email")?.addEventListener("click", async () => {
         const draftSupportUrl = root.querySelector("#em-support-group-url")?.value.trim();
         const draftSupportLabel = root.querySelector("#em-support-group-label")?.value.trim();
+        const draftWsGroupUrl = root.querySelector("#em-ws-group-url")?.value.trim();
+        const draftWsGroupLabel = root.querySelector("#em-ws-group-label")?.value.trim();
+        const draftWsFichaUrl = root.querySelector("#em-ws-ficha-url")?.value.trim();
+        const draftWsEventDate = root.querySelector("#em-ws-event-date")?.value.trim();
+        const draftWsSubject = root.querySelector("#em-ws-subject")?.value.trim();
         const loadPreview = async (evType) => {
+          const isWs = evType === "workshop_welcome";
           const res = await api("/api/admin/notifications/preview-email", {
             method: "POST",
             body: JSON.stringify({
-              customer_name: "Cliente Exemplo",
+              customer_name: isWs ? "Aluno Workshop" : "Cliente Exemplo",
               customer_email: "cliente@exemplo.invalid",
-              plan_tier: "agencia_10",
-              license_key: "CRIA-AG10-0000-0000-0000",
+              plan_tier: isWs ? "workshop_trial_7d" : "agencia_10",
+              license_key: isWs ? "CRIA-WKS7-0000-0000-0000" : "CRIA-AG10-0000-0000-0000",
               event_type: evType,
+              email_template: isWs ? "workshop" : "default",
               ...(draftSupportUrl !== undefined ? { support_group_url: draftSupportUrl } : {}),
               ...(draftSupportLabel !== undefined ? { support_group_label: draftSupportLabel } : {}),
+              ...(draftWsGroupUrl !== undefined ? { workshop_group_url: draftWsGroupUrl } : {}),
+              ...(draftWsGroupLabel !== undefined ? { workshop_group_label: draftWsGroupLabel } : {}),
+              ...(draftWsFichaUrl !== undefined ? { workshop_ficha_url: draftWsFichaUrl } : {}),
+              ...(draftWsEventDate !== undefined ? { workshop_event_date: draftWsEventDate } : {}),
+              ...(draftWsSubject !== undefined ? { workshop_subject: draftWsSubject } : {}),
             }),
           });
           return res;
         };
         try {
-          const initial = await loadPreview("license_issued");
+          const initial = await loadPreview("workshop_welcome");
           openModal({
             title: "Preview Visual dos Templates de E-mail",
             subtitle: initial.subject || "",
-            width: 700,
+            width: 720,
             bodyHtml: `
               <div class="form-stack">
                 <label class="field"><span>Template do Evento</span>
                   <select id="prev-ev-select">
-                    <option value="license_issued">Nova Licença Emitida</option>
+                    <option value="workshop_welcome" selected>🎟️ Boas-vindas Workshop (Passe 7 Dias)</option>
+                    <option value="license_issued">Nova Licença Emitida (Padrão)</option>
+                    <option value="plan_migrated">Upgrade / Migração de Plano (ex.: Trial → Vitalício)</option>
                     <option value="upgrade_added">Upgrade / Bônus Adicionado</option>
                     <option value="subscription_renewed">Assinatura Renovada</option>
                     <option value="license_revoked">Aviso de Revogação / Reembolso</option>
@@ -370,6 +416,11 @@ registerView("messaging", {
           fromName: root.querySelector("#em-from-name")?.value.trim() || "CriativoOS",
           supportGroupUrl: root.querySelector("#em-support-group-url")?.value.trim() || "",
           supportGroupLabel: root.querySelector("#em-support-group-label")?.value.trim() || "Entrar no Grupo de Suporte",
+          workshopSubject: root.querySelector("#em-ws-subject")?.value.trim() || "",
+          workshopEventDate: root.querySelector("#em-ws-event-date")?.value.trim() || "",
+          workshopFichaUrl: root.querySelector("#em-ws-ficha-url")?.value.trim() || "",
+          workshopGroupUrl: root.querySelector("#em-ws-group-url")?.value.trim() || "",
+          workshopGroupLabel: root.querySelector("#em-ws-group-label")?.value.trim() || "",
           useManualDownloadLinks: Boolean(root.querySelector("#em-use-manual-dl")?.checked),
           downloadLinks: {
             windows: root.querySelector("#em-dl-win")?.value.trim() || curDl.windows || "",
@@ -401,14 +452,19 @@ registerView("messaging", {
         }
       });
 
-      root.querySelector("#btn-test-email")?.addEventListener("click", async (e) => {
+      const sendTestByTemplate = async (btn, template) => {
         const to = root.querySelector("#em-test-to")?.value.trim();
         if (!to) return showToast("Informe o e-mail de destino para o teste.", "error");
-        const btn = e.currentTarget;
         setButtonLoading(btn, true, "Enviando...");
         try {
-          await api("/api/admin/notifications/test-email", { method: "POST", body: JSON.stringify({ to }) });
-          showToast("E-mail de teste enviado!", "success");
+          await api("/api/admin/notifications/test-email", {
+            method: "POST",
+            body: JSON.stringify({ to, template }),
+          });
+          showToast(
+            template === "workshop" ? "E-mail teste do Workshop enviado!" : "E-mail de teste enviado!",
+            "success",
+          );
           await refreshDashboardData(["notificationLogs", "overview"]);
           renderLogs();
         } catch (err) {
@@ -418,6 +474,14 @@ registerView("messaging", {
         } finally {
           setButtonLoading(btn, false);
         }
+      };
+
+      root.querySelector("#btn-test-email")?.addEventListener("click", (e) => {
+        void sendTestByTemplate(e.currentTarget, "default");
+      });
+
+      root.querySelector("#btn-test-email-workshop")?.addEventListener("click", (e) => {
+        void sendTestByTemplate(e.currentTarget, "workshop");
       });
 
       root.querySelector("#wa-cfg-form")?.addEventListener("submit", async (e) => {

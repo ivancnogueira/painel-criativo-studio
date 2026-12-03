@@ -26,6 +26,7 @@ const ICON_EDIT = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" s
 const ICON_TRASH = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>`;
 
 const FALLBACK_WEBHOOK_PLANS = [
+  { slug: "workshop_trial_7d", plan_tier: "workshop_trial_7d", nome_exibicao: "Passe Workshop 7 Dias" },
   { slug: "individual", plan_tier: "individual", nome_exibicao: "Individual" },
   { slug: "agencia_10", plan_tier: "agencia_10", nome_exibicao: "Agência 10" },
   { slug: "agencia_ilimitada", plan_tier: "agencia_ilimitada", nome_exibicao: "Agência Ilimitada" },
@@ -725,6 +726,7 @@ registerView("webhooks", {
       let fixedPlanTier = integration?.fixedPlanTier || "individual";
       let fixedUpgrades = [...(integration?.fixedUpgrades || [])];
       let fixedDurationDays = integration?.fixedDurationDays || "";
+      let fixedEmailTemplate = integration?.fixedEmailTemplate || "auto";
       let sendEmail = integration ? Boolean(integration.sendEmail) : true;
       let sendWhatsapp = integration ? Boolean(integration.sendWhatsapp) : true;
       let isActive = integration ? Boolean(integration.isActive) : false;
@@ -755,6 +757,7 @@ registerView("webhooks", {
         extraServersDelta: r.extra_servers_delta ? Number(r.extra_servers_delta) : 1,
         addUpgrades: r.addUpgrades || [],
         durationDays: r.duration_days || "",
+        emailTemplate: r.emailTemplate || r.email_template || "auto",
         defaultAmountReais: r.default_amount_cents ? (Number(r.default_amount_cents) / 100).toFixed(2) : "",
         label: r.label || "",
       }));
@@ -826,14 +829,21 @@ registerView("webhooks", {
                       <label class="field"><span>Plano liberado</span>
                         <select id="wiz-fixed-plan">${renderWebhookPlanOptionsHtml(fixedPlanTier)}</select>
                       </label>
-                      <label class="field"><span>Validade em dias (vazio = vitalícia)</span>
-                        <input type="number" min="1" id="wiz-fixed-days" value="${escapeHtml(fixedDurationDays)}" placeholder="Ex.: 30 ou 365" />
+                      <label class="field"><span>Validade em dias (vazio = padrão do plano)</span>
+                        <input type="number" min="1" id="wiz-fixed-days" value="${escapeHtml(fixedDurationDays)}" placeholder="Ex.: 7, 30 ou 365" />
                       </label>
-                      <div class="field"><span>Upgrades incluídos</span>
-                        <div class="check-row">
-                          <label class="check-pill"><input type="checkbox" id="wiz-fix-bonus" ${fixedUpgrades.includes("bonus") ? "checked" : ""} /> Bônus</label>
-                          <label class="check-pill"><input type="checkbox" id="wiz-fix-video" ${fixedUpgrades.includes("video") ? "checked" : ""} /> Vídeo</label>
-                        </div>
+                      <label class="field"><span>Template de E-mail</span>
+                        <select id="wiz-fixed-email-tpl">
+                          <option value="auto" ${fixedEmailTemplate === "auto" ? "selected" : ""}>Automático (Workshop para Trial 7d)</option>
+                          <option value="workshop" ${fixedEmailTemplate === "workshop" ? "selected" : ""}>E-mail Exclusivo do Workshop</option>
+                          <option value="default" ${fixedEmailTemplate === "default" ? "selected" : ""}>E-mail Padrão de Licença</option>
+                        </select>
+                      </label>
+                    </div>
+                    <div class="field" style="margin-top:8px;"><span>Upgrades incluídos</span>
+                      <div class="check-row">
+                        <label class="check-pill"><input type="checkbox" id="wiz-fix-bonus" ${fixedUpgrades.includes("bonus") ? "checked" : ""} /> Bônus</label>
+                        <label class="check-pill"><input type="checkbox" id="wiz-fix-video" ${fixedUpgrades.includes("video") ? "checked" : ""} /> Vídeo</label>
                       </div>
                     </div>`
                   : ""
@@ -1040,6 +1050,7 @@ registerView("webhooks", {
           if (deliveryMode === "direct") {
             fixedPlanTier = root.querySelector("#wiz-fixed-plan")?.value || fixedPlanTier;
             fixedDurationDays = root.querySelector("#wiz-fixed-days")?.value || "";
+            fixedEmailTemplate = root.querySelector("#wiz-fixed-email-tpl")?.value || fixedEmailTemplate;
             const up = [];
             if (root.querySelector("#wiz-fix-bonus")?.checked) up.push("bonus");
             if (root.querySelector("#wiz-fix-video")?.checked) up.push("video");
@@ -1107,8 +1118,13 @@ registerView("webhooks", {
                   <label><input type="checkbox" data-rupg="bonus" ${r.addUpgrades.includes("bonus") ? "checked" : ""} /> Bônus</label>
                   <label><input type="checkbox" data-rupg="video" ${r.addUpgrades.includes("video") ? "checked" : ""} /> Vídeo</label>
                 </div>
-                <input type="number" min="1" data-rcol="durationDays" value="${escapeHtml(r.durationDays)}" placeholder="Dias" title="Validade em dias" />
+                <input type="number" min="1" data-rcol="durationDays" value="${escapeHtml(r.durationDays)}" placeholder="Dias" title="Validade em dias (vazio = padrão do plano)" />
                 <input type="number" step="0.01" min="0" data-rcol="defaultAmountReais" value="${escapeHtml(r.defaultAmountReais)}" placeholder="R$ fallback" />
+                <select data-rcol="emailTemplate" title="Template de E-mail">
+                  <option value="auto" ${(r.emailTemplate || "auto") === "auto" ? "selected" : ""}>E-mail Auto</option>
+                  <option value="workshop" ${r.emailTemplate === "workshop" ? "selected" : ""}>E-mail Workshop</option>
+                  <option value="default" ${r.emailTemplate === "default" ? "selected" : ""}>E-mail Padrão</option>
+                </select>
                 <button type="button" class="btn btn-danger btn-sm" data-rdel="${idx}">✕</button>
               </div>`,
             )
@@ -1176,6 +1192,7 @@ registerView("webhooks", {
                 fixedPlanTier,
                 fixedUpgrades,
                 fixedDurationDays: fixedDurationDays ? Number(fixedDurationDays) : null,
+                fixedEmailTemplate,
                 sendEmail,
                 sendWhatsapp,
                 fieldMapping: mapping,
@@ -1254,6 +1271,7 @@ registerView("webhooks", {
             extraServersDelta: 1,
             addUpgrades: [],
             durationDays: "",
+            emailTemplate: "auto",
             defaultAmountReais: "",
             label: extracted?.offerName || "",
           });
@@ -1277,6 +1295,7 @@ registerView("webhooks", {
                 : 0,
             addUpgrades: r.addUpgrades,
             durationDays: r.durationDays ? Number(r.durationDays) : null,
+            emailTemplate: r.emailTemplate || "auto",
             defaultAmountCents: Math.max(0, Math.round((Number(String(r.defaultAmountReais || "0").replace(",", ".")) || 0) * 100)),
             label: r.label,
           }));
@@ -1289,6 +1308,7 @@ registerView("webhooks", {
                 fixedPlanTier,
                 fixedUpgrades,
                 fixedDurationDays: fixedDurationDays ? Number(fixedDurationDays) : null,
+                fixedEmailTemplate,
                 sendEmail,
                 sendWhatsapp,
                 isActive: activateFlag,

@@ -508,17 +508,28 @@ export function createLicenseAdminRouter({
   router.post("/admin/notifications/test-email", requireAdmin, async (req, res) => {
     const to = String(req.body?.to || req.adminSession.email || "").trim();
     if (!to) return res.status(400).json({ error: "missing_email" });
-    const result = await emailDispatcher.sendTestEmail(to);
+    const template = req.body?.template === "workshop" ? "workshop" : "default";
+    const result = await emailDispatcher.sendTestEmail(to, { template });
     return res.status(result.ok ? 200 : 400).json(result);
   });
 
   router.post("/admin/notifications/preview-email", requireAdmin, (req, res) => {
     const body = req.body || {};
     const catalog = typeof getPlanCatalog === "function" ? getPlanCatalog() : PLAN_MATRIX;
-    const planTier = catalog[body.plan_tier] ? body.plan_tier : "individual";
+    const requestedPlanTier = body.event_type === "workshop_welcome" && !body.plan_tier ? "workshop_trial_7d" : body.plan_tier;
+    const planTier = catalog[requestedPlanTier] ? requestedPlanTier : "individual";
     const meta = catalog[planTier] || PLAN_MATRIX.individual;
     const pubCfg = emailDispatcher.getPublicConfig();
     const eventType = String(body.event_type || "license_issued");
+    const emailTemplate = ["workshop", "default", "auto"].includes(String(body.email_template || "").toLowerCase())
+      ? String(body.email_template).toLowerCase()
+      : eventType === "workshop_welcome"
+        ? "workshop"
+        : "auto";
+    const defaultExpiryPreview =
+      eventType === "workshop_welcome" || planTier === "workshop_trial_7d"
+        ? new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString()
+        : null;
     const payload = buildLicenseEmailPayload({
       license: {
         customer_name: String(body.customer_name || "Cliente Exemplo"),
@@ -531,6 +542,7 @@ export function createLicenseAdminRouter({
         extra_servers: Number(body.extra_servers || 0),
         max_machines: meta.max_machines,
         upgrades: normalizeUpgrades(body.upgrades || []),
+        expires_at: body.expires_at ?? defaultExpiryPreview,
         delivery_token: body.delivery_token || "preview-token-demo",
       },
       downloadLinks: pubCfg.downloadLinks,
@@ -538,6 +550,14 @@ export function createLicenseAdminRouter({
       eventType,
       supportGroupUrl: body.support_group_url !== undefined ? body.support_group_url : pubCfg.supportGroupUrl,
       supportGroupLabel: body.support_group_label !== undefined ? body.support_group_label : pubCfg.supportGroupLabel,
+      emailTemplate,
+      workshopConfig: {
+        groupUrl: body.workshop_group_url !== undefined ? body.workshop_group_url : pubCfg.workshopGroupUrl,
+        groupLabel: body.workshop_group_label !== undefined ? body.workshop_group_label : pubCfg.workshopGroupLabel,
+        fichaUrl: body.workshop_ficha_url !== undefined ? body.workshop_ficha_url : pubCfg.workshopFichaUrl,
+        eventDate: body.workshop_event_date !== undefined ? body.workshop_event_date : pubCfg.workshopEventDate,
+        subject: body.workshop_subject !== undefined ? body.workshop_subject : pubCfg.workshopSubject,
+      },
     });
     return res.json({ ok: true, ...payload });
   });

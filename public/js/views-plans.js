@@ -66,10 +66,15 @@ function openPlanModal(plan = null, onSaved = null) {
             <input type="number" id="pl-machines" min="1" required value="${escapeHtml(plan?.max_machines ?? 2)}" />
           </label>
           <label class="field">
-            <span>Ordem (ranking)</span>
-            <input type="number" id="pl-sort" step="1" value="${escapeHtml(plan?.sort_order ?? 100)}" />
+            <span>Validade padrão (dias)</span>
+            <input type="number" id="pl-duration" min="1" value="${escapeHtml(plan?.default_duration_days ?? "")}" placeholder="Vazio = vitalício" />
           </label>
         </div>
+
+        <label class="field">
+          <span>Ordem de ranking (upgrade automático segue ordem crescente)</span>
+          <input type="number" id="pl-sort" step="1" value="${escapeHtml(plan?.sort_order ?? 100)}" />
+        </label>
 
         <div class="check-row">
           <label class="check-pill">
@@ -116,6 +121,7 @@ function openPlanModal(plan = null, onSaved = null) {
         if (root.querySelector("#pl-upg-bonus")?.checked) upgrades.push("bonus");
         if (root.querySelector("#pl-upg-video")?.checked) upgrades.push("video");
         const priceNum = Number.parseFloat(root.querySelector("#pl-price")?.value || "0");
+        const rawDuration = (root.querySelector("#pl-duration")?.value || "").trim();
         const payload = {
           nome_exibicao: nameEl?.value?.trim() || "",
           prefix: (root.querySelector("#pl-prefix")?.value || "").trim().toUpperCase(),
@@ -123,6 +129,7 @@ function openPlanModal(plan = null, onSaved = null) {
           max_machines: Number.parseInt(root.querySelector("#pl-machines")?.value || "2", 10),
           default_upgrades: upgrades,
           default_price_cents: Number.isFinite(priceNum) && priceNum >= 0 ? Math.round(priceNum * 100) : 0,
+          default_duration_days: rawDuration ? Number.parseInt(rawDuration, 10) : null,
           sort_order: Number.parseInt(root.querySelector("#pl-sort")?.value || "100", 10),
           description: root.querySelector("#pl-desc")?.value?.trim() || null,
         };
@@ -193,6 +200,7 @@ registerView("plans", {
                   <th>Prefixo</th>
                   <th>Servidores</th>
                   <th>PCs</th>
+                  <th>Validade padrão</th>
                   <th>Upgrades inclusos</th>
                   <th>Preço padrão</th>
                   <th>Licenças</th>
@@ -203,13 +211,14 @@ registerView("plans", {
               <tbody>
                 ${
                   plans.length === 0
-                    ? `<tr><td colspan="9" class="muted" style="text-align:center;padding:24px;">Nenhum plano customizado ainda.</td></tr>`
+                    ? `<tr><td colspan="10" class="muted" style="text-align:center;padding:24px;">Nenhum plano customizado ainda.</td></tr>`
                     : plans
                         .map((p) => {
                           const slug = p.slug || p.plan_tier;
                           const upgs = Array.isArray(p.default_upgrades) && p.default_upgrades.length
                             ? p.default_upgrades.map((u) => escapeHtml(String(u).toUpperCase())).join(" / ")
                             : "—";
+                          const durLabel = p.default_duration_days ? `${Number(p.default_duration_days)} dia(s)` : "Vitalício / Regra";
                           const count = Number(p.licenses_count || 0);
                           const canDelete = !p.is_system && count === 0;
                           return `
@@ -221,6 +230,7 @@ registerView("plans", {
                               <td><span class="mono">CRIA-${escapeHtml(p.prefix || "IND")}</span></td>
                               <td class="tabular-nums">${escapeHtml(formatServersCap(p.max_servers))}</td>
                               <td class="tabular-nums">${escapeHtml(p.max_machines ?? 2)}</td>
+                              <td class="tabular-nums">${escapeHtml(durLabel)}</td>
                               <td>${upgs}</td>
                               <td class="tabular-nums">${escapeHtml(formatMoney(p.default_price_cents || 0))}</td>
                               <td class="tabular-nums">${count}</td>

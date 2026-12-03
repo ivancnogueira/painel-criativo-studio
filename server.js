@@ -75,6 +75,7 @@ export function createPainelApp(options = {}) {
     const emailCfg = licenseHub.emailDispatcher.getPublicConfig();
     const catalog = licenseHub.getPlanCatalog();
     const planMeta = catalog[lic.plan_tier] || { nome_exibicao: lic.plan_tier };
+    const isWorkshopTrial = lic.plan_tier === "workshop_trial_7d";
     return res.json({
       ok: true,
       delivery: {
@@ -92,8 +93,14 @@ export function createPainelApp(options = {}) {
         upgrades: lic.upgrades,
         expires_at: lic.expires_at,
         download_links: emailCfg.downloadLinks,
-        support_group_url: emailCfg.supportGroupUrl || null,
-        support_group_label: emailCfg.supportGroupLabel || "Entrar no Grupo de Suporte",
+        support_group_url: isWorkshopTrial
+          ? emailCfg.workshopGroupUrl || emailCfg.supportGroupUrl || null
+          : emailCfg.supportGroupUrl || null,
+        support_group_label: isWorkshopTrial
+          ? emailCfg.workshopGroupLabel || emailCfg.supportGroupLabel || "Entrar no Grupo VIP de Alunos"
+          : emailCfg.supportGroupLabel || "Entrar no Grupo de Suporte",
+        workshop_ficha_url: isWorkshopTrial ? emailCfg.workshopFichaUrl || null : null,
+        is_workshop_trial: isWorkshopTrial,
       },
     });
   });

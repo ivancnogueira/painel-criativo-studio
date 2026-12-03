@@ -202,11 +202,22 @@
               "<li>Informe o e-mail <strong>" + esc(d.customer_email) + "</strong> e cole a chave acima.</li>" +
               "<li>Clique em <strong>Ativar licença agora</strong>.</li>" +
             "</ol>" +
+            (d.is_workshop_trial && d.workshop_ficha_url && d.status !== "revoked"
+              ? '<div class="support-box" style="background:rgba(185,252,1,0.08);border-color:rgba(185,252,1,0.35);">' +
+                  '<div class="support-box-copy">' +
+                    "<strong>Passo Preparatório · Ficha Estratégica do Negócio</strong>" +
+                    "<span>Preencha antes do workshop para gerar o Dossiê PDF da sua marca.</span>" +
+                  "</div>" +
+                  '<a class="btn-support" style="background:#b9fc01;color:#050608;" href="' + esc(d.workshop_ficha_url) + '" target="_blank" rel="noopener noreferrer">' +
+                    "Preencher Ficha (PDF) →" +
+                  "</a>" +
+                "</div>"
+              : "") +
             (d.support_group_url && d.status !== "revoked"
               ? '<div class="support-box">' +
                   '<div class="support-box-copy">' +
-                    "<strong>Grupo Oficial de Suporte</strong>" +
-                    "<span>Tire dúvidas, receba novidades e fale com a comunidade de alunos.</span>" +
+                    "<strong>" + (d.is_workshop_trial ? "Grupo VIP Fechado dos Alunos" : "Grupo Oficial de Suporte") + "</strong>" +
+                    "<span>" + (d.is_workshop_trial ? "Entre agora para receber o link da sala ao vivo no sábado e o Guia do Aluno." : "Tire dúvidas, receba novidades e fale com a comunidade de alunos.") + "</span>" +
                   "</div>" +
                   '<a class="btn-support" href="' + esc(d.support_group_url) + '" target="_blank" rel="noopener noreferrer">' +
                     esc(d.support_group_label || "Entrar no Grupo de Suporte") + " →" +
