@@ -124,11 +124,11 @@ registerView("messaging", {
                 <div class="grid-2">
                   <label class="field">
                     <span>Link do Grupo de Suporte (WhatsApp / Comunidade)</span>
-                    <input type="url" id="em-support-group-url" value="${escapeHtml(curEm.supportGroupUrl || "")}" placeholder="https://chat.whatsapp.com/..." />
+                    <input type="url" id="em-support-group-url" value="${escapeHtml(curEm.supportGroupUrl || "")}" placeholder="https://chat.whatsapp.com/FxVkK9yXv9vC22HcYb2mYV?s=cl&p=a&iam=2" />
                   </label>
                   <label class="field">
                     <span>Texto do Botão de Suporte</span>
-                    <input type="text" id="em-support-group-label" value="${escapeHtml(curEm.supportGroupLabel || "Entrar no Grupo de Suporte")}" placeholder="Entrar no Grupo de Suporte" />
+                    <input type="text" id="em-support-group-label" value="${escapeHtml(curEm.supportGroupLabel || "Entrar na Comunidade de Suporte")}" placeholder="Entrar na Comunidade de Suporte" />
                   </label>
                 </div>
                 <p class="muted" style="margin:-4px 0 4px;font-size:12px;">Quando preenchido, o botão do grupo aparece automaticamente nos e-mails de licença e no Portal de Entrega.</p>
@@ -415,7 +415,7 @@ registerView("messaging", {
           provider: emailProvider,
           fromName: root.querySelector("#em-from-name")?.value.trim() || "CriativoOS",
           supportGroupUrl: root.querySelector("#em-support-group-url")?.value.trim() || "",
-          supportGroupLabel: root.querySelector("#em-support-group-label")?.value.trim() || "Entrar no Grupo de Suporte",
+          supportGroupLabel: root.querySelector("#em-support-group-label")?.value.trim() || "Entrar na Comunidade de Suporte",
           workshopSubject: root.querySelector("#em-ws-subject")?.value.trim() || "",
           workshopEventDate: root.querySelector("#em-ws-event-date")?.value.trim() || "",
           workshopFichaUrl: root.querySelector("#em-ws-ficha-url")?.value.trim() || "",

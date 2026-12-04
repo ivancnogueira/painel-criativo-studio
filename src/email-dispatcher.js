@@ -6,7 +6,8 @@ const DEFAULT_DOWNLOAD_LINKS = {
   linux: "https://github.com/ivancnogueira/criativo-studio/releases/download/v1.0.4/CriativoOS-1.0.4-x86_64.AppImage",
 };
 
-const DEFAULT_SUPPORT_GROUP_LABEL = "Entrar no Grupo de Suporte";
+const DEFAULT_SUPPORT_GROUP_URL = "https://chat.whatsapp.com/FxVkK9yXv9vC22HcYb2mYV?s=cl&p=a&iam=2";
+const DEFAULT_SUPPORT_GROUP_LABEL = "Entrar na Comunidade de Suporte";
 const DEFAULT_WORKSHOP_GROUP_URL = "https://chat.whatsapp.com/J2fNDU3R1FuAhbaFQrRCN5";
 const DEFAULT_WORKSHOP_GROUP_LABEL = "Entrar no Grupo VIP de Alunos no WhatsApp";
 const DEFAULT_WORKSHOP_FICHA_URL = "https://criativoos.com.br/ficha-do-negocio";
@@ -405,8 +406,8 @@ export function buildLicenseEmailPayload({
               ${
                 cleanSupportUrl
                   ? `<div style="margin-top:22px;background:#101c18;border:1px solid #1f4d3a;border-radius:12px;padding:16px 18px;text-align:center;">
-                      <div style="font-size:13px;font-weight:700;color:#ffffff;margin-bottom:4px;">Precisa de ajuda ou quer acompanhar as novidades?</div>
-                      <div style="font-size:12.5px;color:#9ca3af;margin-bottom:12px;">Entre no nosso grupo oficial de suporte para tirar dúvidas e conversar com outros usuários.</div>
+                      <div style="font-size:13px;font-weight:700;color:#ffffff;margin-bottom:4px;">Convite: Comunidade Oficial de Suporte no WhatsApp</div>
+                      <div style="font-size:12.5px;color:#9ca3af;margin-bottom:12px;">Entre na nossa comunidade oficial de suporte para tirar dúvidas, acompanhar atualizações e trocar experiências com outros usuários do CriativoOS.</div>
                       <a href="${escapeHtml(cleanSupportUrl)}" style="display:inline-block;background:#25D366;color:#081c0f;text-decoration:none;font-weight:700;font-size:13.5px;padding:10px 20px;border-radius:9px;">
                         ${escapeHtml(cleanSupportLabel)} →
                       </a>
@@ -492,7 +493,12 @@ export function createEmailDispatcher({
       resendApiKey: vault.getSetting("resend_api_key", process.env.RESEND_API_KEY || ""),
       useManualDownloadLinks: Boolean(vault.getSetting("use_manual_download_links", false)),
       downloadLinks: resolveDownloadLinks(),
-      supportGroupUrl: sanitizeSupportUrl(vault.getSetting("support_group_url", process.env.SUPPORT_GROUP_URL || "")),
+      supportGroupUrl: sanitizeSupportUrl(
+        vault.getSetting(
+          "support_group_url",
+          process.env.SUPPORT_GROUP_URL !== undefined ? process.env.SUPPORT_GROUP_URL : DEFAULT_SUPPORT_GROUP_URL,
+        ),
+      ),
       supportGroupLabel:
         String(
           vault.getSetting("support_group_label", process.env.SUPPORT_GROUP_LABEL || DEFAULT_SUPPORT_GROUP_LABEL),

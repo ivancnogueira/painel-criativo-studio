@@ -473,6 +473,26 @@ describe("Novo Motor de Webhooks (14 Plataformas), Entregas & Proteções de Lic
   it("Grupo de suporte configurável aparece no e-mail de licença, no preview e no portal /api/delivery/:token", async () => {
     const { baseUrl, cookie, sentEmails } = await startServer();
 
+    // Por padrão, a comunidade oficial de suporte já vem preenchida para licenças normais
+    const defaultCfgRes = await fetch(`${baseUrl}/api/admin/notifications/config`, {
+      headers: { Cookie: cookie },
+    });
+    assert.equal(defaultCfgRes.status, 200);
+    const defaultCfgJson = await defaultCfgRes.json();
+    assert.equal(
+      defaultCfgJson.email.supportGroupUrl,
+      "https://chat.whatsapp.com/FxVkK9yXv9vC22HcYb2mYV?s=cl&p=a&iam=2",
+    );
+
+    const defaultPrev = await (
+      await fetch(`${baseUrl}/api/admin/notifications/preview-email`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: cookie },
+        body: JSON.stringify({ event_type: "license_issued", plan_tier: "individual" }),
+      })
+    ).json();
+    assert.match(defaultPrev.html, /https:\/\/chat\.whatsapp\.com\/FxVkK9yXv9vC22HcYb2mYV\?s=cl&amp;p=a&amp;iam=2/);
+
     // URL inválida (javascript:) deve ser sanitizada para vazio
     const badCfgRes = await fetch(`${baseUrl}/api/admin/notifications/email-config`, {
       method: "PUT",
@@ -1049,6 +1069,7 @@ describe("Novo Motor de Webhooks (14 Plataformas), Entregas & Proteções de Lic
     const wsMail = sentEmails[0];
     assert.ok(wsMail.subject.includes("Workshop CriativoOS"), `Assunto inesperado: ${wsMail.subject}`);
     assert.ok(wsMail.html.includes("https://chat.whatsapp.com/J2fNDU3R1FuAhbaFQrRCN5"), "E-mail do Workshop deve conter link do Grupo VIP fechado");
+    assert.ok(!wsMail.html.includes("FxVkK9yXv9vC22HcYb2mYV"), "E-mail do Workshop NÃO deve conter o link da comunidade de suporte das licenças normais");
     assert.ok(wsMail.html.includes("https://criativoos.com.br/ficha-do-negocio"), "E-mail do Workshop deve conter link da Ficha do Negócio");
 
     // 4) Valida endpoint público /api/delivery/:token para Trial Workshop
@@ -1080,6 +1101,10 @@ describe("Novo Motor de Webhooks (14 Plataformas), Entregas & Proteções de Lic
     assert.ok(licenseHub.findLicenseByKey(wh1Json.license_key), "Chave anterior CRIA-WKS7-... deve continuar resolvida via alias");
     assert.equal(sentEmails.length, 2);
     assert.ok(sentEmails[1].subject.includes("atualizado"), `Segundo e-mail deve ser de migração: ${sentEmails[1].subject}`);
+    assert.ok(
+      sentEmails[1].html.includes("https://chat.whatsapp.com/FxVkK9yXv9vC22HcYb2mYV?s=cl&amp;p=a&amp;iam=2"),
+      "E-mail de licença normal/upgrade deve incluir o convite para a comunidade oficial de suporte",
+    );
 
     // 6) Compra acidental posterior de ingresso R$ 9,90 por quem já tem Vitalício -> não rebaixa nem coloca expiração
     const wh3 = await fetch(webhookUrl, {

@@ -563,4 +563,32 @@ export function ensureSchemaAndMigrations(db) {
        VALUES ('plan_catalog_overrides_migrated', '1', 0, ?);`,
     ).run(nowSeed);
   }
+
+  // Define o link padrão da Comunidade de Suporte (WhatsApp) uma única vez caso esteja vazio em bancos existentes
+  const supportSeeded = db
+    .prepare(`SELECT setting_value FROM painel_settings WHERE setting_key = 'support_group_default_seeded' LIMIT 1;`)
+    .get();
+  if (!supportSeeded) {
+    const existingSupportRow = db
+      .prepare(`SELECT setting_value FROM painel_settings WHERE setting_key = 'support_group_url' LIMIT 1;`)
+      .get();
+    let parsedSupportUrl = "";
+    if (existingSupportRow?.setting_value) {
+      try {
+        parsedSupportUrl = String(JSON.parse(existingSupportRow.setting_value) || "").trim();
+      } catch {
+        parsedSupportUrl = "";
+      }
+    }
+    if (!parsedSupportUrl) {
+      db.prepare(
+        `INSERT OR REPLACE INTO painel_settings (setting_key, setting_value, is_secret, updated_at)
+         VALUES ('support_group_url', ?, 0, ?);`,
+      ).run(JSON.stringify("https://chat.whatsapp.com/FxVkK9yXv9vC22HcYb2mYV?s=cl&p=a&iam=2"), nowSeed);
+    }
+    db.prepare(
+      `INSERT OR REPLACE INTO painel_settings (setting_key, setting_value, is_secret, updated_at)
+       VALUES ('support_group_default_seeded', '1', 0, ?);`,
+    ).run(nowSeed);
+  }
 }
