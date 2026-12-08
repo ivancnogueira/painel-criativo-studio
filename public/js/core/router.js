@@ -8,6 +8,7 @@ export const ROUTES = [
       { id: "overview", label: "Visão Geral", icon: "grid" },
       { id: "sales", label: "Vendas & Financeiro", icon: "chart" },
       { id: "licenses", label: "Licenças & Clientes", icon: "key" },
+      { id: "leads", label: "Leads & Captura", icon: "users", badgeKey: "newLeads" },
       { id: "plans", label: "Planos & Limites", icon: "layers" },
     ],
   },
@@ -29,6 +30,7 @@ const ICONS = {
   grid: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>`,
   chart: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3v18h18"/><path d="M18 17V9M13 17V5M8 17v-3"/></svg>`,
   key: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="7.5" cy="15.5" r="4.5"/><path d="m21 2-9.6 9.6M15.5 7.5l3 3L22 7l-3-3"/></svg>`,
+  users: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>`,
   layers: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>`,
   webhook: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>`,
   mail: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m22 7-10 6L2 7"/></svg>`,
@@ -94,7 +96,13 @@ export function renderSidebarNav() {
     const itemsHtml = grp.items
       .map((item) => {
         const isActive = item.id === activeRoute;
-        const badgeCount = item.badgeKey === "webhookErrors" ? webhookErrors : 0;
+        const newLeadsCount = Number(store.get().leadsStats?.newCount || 0);
+        const badgeCount =
+          item.badgeKey === "webhookErrors"
+            ? webhookErrors
+            : item.badgeKey === "newLeads"
+              ? newLeadsCount
+              : 0;
         const badgeHtml = badgeCount > 0 ? `<span class="nav-badge tabular-nums">${badgeCount}</span>` : "";
         return `
           <button type="button" class="nav-item ${isActive ? "active" : ""}" data-route="${escapeHtml(item.id)}">

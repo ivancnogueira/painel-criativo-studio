@@ -6,6 +6,7 @@ import { createLicenseHub } from "./src/license-hub.js";
 import { createSalesWebhooksRouter } from "./src/webhooks-sales.js";
 import { createIntegrationsWebhooksRouter } from "./src/webhooks-integrations.js";
 import { createMetaWebhookRelayRouter } from "./src/meta-webhook-relay.js";
+import { createLeadsRouter } from "./src/leads-router.js";
 
 if (typeof process.loadEnvFile === "function") {
   try {
@@ -59,9 +60,14 @@ export function createPainelApp(options = {}) {
     requireAdmin: licenseHub.requireAdmin,
     findLicenseByKey: licenseHub.findLicenseByKey,
   });
+  const leadsRouter = createLeadsRouter({
+    db: licenseHub.db,
+    requireAdmin: licenseHub.requireAdmin,
+  });
 
   app.use("/api", licenseHub.router);
   app.use("/api", metaRelayRouter);
+  app.use("/api", leadsRouter);
   app.use("/api", integrationsRouter);
   app.use("/api", salesRouter);
 

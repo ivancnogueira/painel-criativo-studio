@@ -11,6 +11,10 @@ const initialState = {
   plans: [],
   plansMap: {},
   licenses: [],
+  leads: [],
+  leadsStats: null,
+  leadSources: [],
+  leadWebhooks: [],
   integrations: [],
   platforms: [],
   webhooksConfig: null,
@@ -88,6 +92,20 @@ export async function refreshDashboardData(scopes = ["all"]) {
   if (loadAll || scopeSet.has("licenses")) {
     tasks.push(api("/api/admin/licenses?limit=200"));
     assigners.push((res) => ({ licenses: res.licenses || [] }));
+  }
+
+  if (loadAll || scopeSet.has("leads")) {
+    tasks.push(api("/api/admin/leads?limit=250"));
+    assigners.push((res) => ({
+      leads: res.leads || [],
+      leadsStats: res.stats || null,
+      leadSources: res.sources || [],
+    }));
+  }
+
+  if (loadAll || scopeSet.has("leads") || scopeSet.has("webhooks")) {
+    tasks.push(api("/api/admin/lead-webhooks"));
+    assigners.push((res) => ({ leadWebhooks: res.webhooks || [] }));
   }
 
   if (loadAll || scopeSet.has("webhooks") || scopeSet.has("integrations")) {

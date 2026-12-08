@@ -8,7 +8,7 @@ import {
   showToast,
 } from "./core/api.js";
 import { refreshDashboardData, store } from "./core/state.js";
-import { registerView } from "./core/router.js";
+import { navigate, registerView } from "./core/router.js";
 import { renderMetaRelayLiveTab } from "./views-meta-relay.js";
 import {
   LEGACY_GATEWAYS,
@@ -94,6 +94,7 @@ registerView("webhooks", {
               <button type="button" class="tab-btn ${activeTab === "deliveries" ? "active" : ""}" data-wh-tab="deliveries">Entregas & Logs</button>
               <button type="button" class="tab-btn ${activeTab === "meta_relay" ? "active" : ""}" data-wh-tab="meta_relay">Relay Instagram (Ao Vivo)</button>
               <button type="button" class="tab-btn ${activeTab === "simulator" ? "active" : ""}" data-wh-tab="simulator">Simulador</button>
+              <button type="button" class="tab-btn" id="btn-wh-leads-capture">Captura de Leads (${(store.get().leadWebhooks || []).length}) →</button>
             </div>
             <button type="button" class="btn btn-primary" id="btn-new-integration">+ Nova Integração</button>
           </div>
@@ -111,6 +112,9 @@ registerView("webhooks", {
       root.querySelector("#btn-new-integration")?.addEventListener("click", () => {
         subMode = "catalog";
         void renderMode();
+      });
+      root.querySelector("#btn-wh-leads-capture")?.addEventListener("click", () => {
+        navigate("leads", { tab: "webhooks" });
       });
     }
 

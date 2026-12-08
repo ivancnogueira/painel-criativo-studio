@@ -238,6 +238,50 @@ export function ensureSchemaAndMigrations(db) {
     );
 
     CREATE INDEX IF NOT EXISTS idx_notif_queue_due ON notification_queue(status, next_retry_at);
+
+    CREATE TABLE IF NOT EXISTS lead_webhooks (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      slug TEXT NOT NULL UNIQUE,
+      source_tag TEXT NOT NULL,
+      description TEXT,
+      url_token TEXT NOT NULL,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      leads_count INTEGER NOT NULL DEFAULT 0,
+      last_received_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_lead_webhooks_slug ON lead_webhooks(slug);
+
+    CREATE TABLE IF NOT EXISTS leads (
+      id TEXT PRIMARY KEY,
+      webhook_id TEXT REFERENCES lead_webhooks(id) ON DELETE SET NULL,
+      name TEXT NOT NULL,
+      email TEXT NOT NULL,
+      email_lower TEXT NOT NULL,
+      whatsapp TEXT NOT NULL,
+      source_tag TEXT NOT NULL DEFAULT 'criativoos',
+      page_path TEXT,
+      asset_label TEXT,
+      utm_source TEXT,
+      utm_medium TEXT,
+      utm_campaign TEXT,
+      downloads_count INTEGER NOT NULL DEFAULT 1,
+      status TEXT NOT NULL DEFAULT 'novo' CHECK(status IN ('novo', 'contatado', 'qualificado', 'convertido', 'arquivado')),
+      notes TEXT,
+      metadata_json TEXT NOT NULL DEFAULT '{}',
+      first_seen_at TEXT NOT NULL,
+      last_seen_at TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE(email_lower, source_tag)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_leads_email_lower ON leads(email_lower);
+    CREATE INDEX IF NOT EXISTS idx_leads_source_tag ON leads(source_tag);
+    CREATE INDEX IF NOT EXISTS idx_leads_last_seen ON leads(last_seen_at DESC);
   `);
 
   ensureColumns(db, "sales_webhook_deliveries", [
