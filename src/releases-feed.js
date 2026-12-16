@@ -562,7 +562,17 @@ export function createReleasesFeedRouter(hubApi, options = {}) {
     res.send(resolveInstallServerScript());
   });
 
+  router.options("/releases/public-latest", (_req, res) => {
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Access-Control-Allow-Methods", "GET, OPTIONS");
+    res.setHeader("Access-Control-Allow-Headers", "Accept, Content-Type");
+    return res.status(204).end();
+  });
+
   router.get("/releases/public-latest", (req, res) => {
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Access-Control-Allow-Methods", "GET, OPTIONS");
+    res.setHeader("Cache-Control", "public, max-age=120");
     const latest = getLatestRelease("stable");
     if (!latest) return res.status(404).json({ error: "no_release_published" });
     const baseUrl = resolveHubPublicBaseUrl(req);
@@ -617,16 +627,22 @@ export function createReleasesFeedRouter(hubApi, options = {}) {
     if (!lic) return;
     const channel = req.query.channel === "beta" ? "beta" : "stable";
     let latest = getLatestRelease(channel);
-    if (enableAutoGithubSync) {
+    const r2Ready = Boolean(options.enableAutoGithubSync) && resolveR2Config().configured;
+    const autoSyncFn = r2Ready
+      ? () => syncLatestFromR2({ includePrereleases: true })
+      : enableAutoGithubSync
+        ? () => syncLatestFromGithub({ repo: autoGithubRepo })
+        : null;
+    if (autoSyncFn) {
       if (!latest) {
         try {
-          await syncLatestFromGithub({ repo: autoGithubRepo });
+          await autoSyncFn();
           latest = getLatestRelease(channel);
         } catch {
-          // Segue para 404 caso GitHub esteja indisponível
+          // Segue para 404 caso R2/GitHub esteja indisponível
         }
       } else if (Date.now() - lastGithubSyncAt >= AUTO_SYNC_INTERVAL_MS) {
-        void syncLatestFromGithub({ repo: autoGithubRepo }).catch(() => {});
+        void autoSyncFn().catch(() => {});
       }
     }
     if (!latest) return res.status(404).json({ error: "no_release_published" });

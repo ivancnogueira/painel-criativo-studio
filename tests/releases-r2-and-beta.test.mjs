@@ -208,8 +208,16 @@ describe("Cloudflare R2 Releases, Presigned URLs & Early Access SemVer (BLOCKER-
       assert.equal(delDl.status, 302);
       assert.match(delDl.headers.get("location") || "", /CriativoOS-Setup-1\.3\.0\.exe/);
 
-      // 4. Rota pública /api/releases/public-latest e bloqueio via ALLOW_PUBLIC_DOWNLOADS=false
-      const pubLatest = await (await fetch(`${baseUrl}/api/releases/public-latest`)).json();
+      // 4. Rota pública /api/releases/public-latest (com CORS para SPA estática) e bloqueio via ALLOW_PUBLIC_DOWNLOADS=false
+      const pubOptionsRes = await fetch(`${baseUrl}/api/releases/public-latest`, { method: "OPTIONS" });
+      assert.equal(pubOptionsRes.status, 204);
+      assert.equal(pubOptionsRes.headers.get("access-control-allow-origin"), "*");
+      assert.match(pubOptionsRes.headers.get("access-control-allow-methods") || "", /GET/);
+
+      const pubLatestRes = await fetch(`${baseUrl}/api/releases/public-latest`);
+      assert.equal(pubLatestRes.status, 200);
+      assert.equal(pubLatestRes.headers.get("access-control-allow-origin"), "*");
+      const pubLatest = await pubLatestRes.json();
       assert.equal(pubLatest.version, "v1.3.0");
       assert.equal(pubLatest.public_downloads_enabled, true);
       assert.ok(pubLatest.downloads.windows.url.endsWith("/api/releases/public/windows"));
