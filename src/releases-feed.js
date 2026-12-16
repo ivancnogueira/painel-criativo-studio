@@ -3,7 +3,7 @@ import express from "express";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { createPresignedGetUrl, resolveR2Config } from "./r2-storage.js";
+import { createPresignedGetUrl, getObjectFromR2, listObjectsInR2, resolveR2Config } from "./r2-storage.js";
 import {
   compareSemver,
   inferPlatformFromAssetName,
@@ -420,7 +420,134 @@ export function createReleasesFeedRouter(hubApi, options = {}) {
     return inFlightGithubSync;
   }
 
-  if (enableAutoGithubSync) {
+  async function fetchR2ReleaseDraft({ tag = "", includePrereleases = false } = {}) {
+    const cfg = resolveR2Config();
+    if (!cfg.configured) {
+      const err = new Error("Cloudflare R2 não configurado no .env do Painel.");
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const listed = await listObjectsInR2({ maxKeys: 1000, fetchImpl });
+    const keys = Array.isArray(listed?.keys) ? listed.keys : [];
+    const manifestMatches = [];
+    for (const key of keys) {
+      const m = String(key).match(/(?:^|\/)(v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\/release-manifest\.json$/i);
+      if (!m) continue;
+      const version = m[1].replace(/^v/i, "");
+      manifestMatches.push({ key: String(key), tag: m[1], version });
+    }
+
+    const rawTag = String(tag || "").trim().replace(/^v/i, "");
+    let picked = null;
+    if (rawTag) {
+      picked = manifestMatches.find((item) => item.version.toLowerCase() === rawTag.toLowerCase()) || null;
+      if (!picked) {
+        const err = new Error(`Manifesto v${rawTag}/release-manifest.json não encontrado no bucket R2 (${cfg.privateBucket}).`);
+        err.statusCode = 404;
+        throw err;
+      }
+    } else {
+      const pool = includePrereleases
+        ? manifestMatches
+        : manifestMatches.filter((item) => !isPrereleaseSemver(item.version));
+      pool.sort((a, b) => compareSemver(b.version, a.version));
+      picked = pool[0] || null;
+      if (!picked) {
+        const err = new Error(`Nenhuma release publicada encontrada no Cloudflare R2 (${cfg.privateBucket}).`);
+        err.statusCode = 404;
+        throw err;
+      }
+    }
+
+    const obj = await getObjectFromR2({ objectKey: picked.key, fetchImpl });
+    let manifest = {};
+    try {
+      manifest = JSON.parse(obj.text || "{}");
+    } catch {
+      const err = new Error(`Manifesto JSON inválido em ${picked.key}.`);
+      err.statusCode = 502;
+      throw err;
+    }
+
+    const version = String(manifest.version || picked.version).replace(/^v/i, "").trim();
+    const channel = manifest.channel === "beta" || isPrereleaseSemver(version) ? "beta" : "stable";
+    const prefixStrip = cfg.keyPrefix ? `${cfg.keyPrefix}/` : "";
+    const tagFolder = picked.tag.startsWith("v") ? picked.tag : `v${version}`;
+    const artifacts = Array.isArray(manifest.artifacts)
+      ? manifest.artifacts.map((art) => {
+          const rawR2 = String(art?.r2_key || `${tagFolder}/${path.basename(String(art?.filename || ""))}`).replace(/^\/+/, "");
+          const relR2 = prefixStrip && rawR2.startsWith(prefixStrip) ? rawR2.slice(prefixStrip.length) : rawR2;
+          return {
+            ...art,
+            r2_key: relR2,
+            r2_bucket: art?.r2_bucket || cfg.privateBucket,
+          };
+        })
+      : [];
+
+    const changelogMarkdown =
+      String(manifest.changelog_markdown || "").trim() ||
+      `## CriativoOS v${version}\n\n- Instaladores Desktop multiplataforma e pacote VPS sincronizados do Cloudflare R2 privado (${artifacts.length} artefatos).`;
+
+    return {
+      version,
+      channel,
+      changelog_markdown: changelogMarkdown,
+      artifacts,
+      tag_name: manifest.tag_name || `v${version}`,
+      html_url: null,
+      source: "cloudflare_r2",
+    };
+  }
+
+  async function syncLatestFromR2({ tag = "", includePrereleases = true } = {}) {
+    if (inFlightGithubSync) return inFlightGithubSync;
+    const runSync = async () => {
+      const rawTag = String(tag || "").trim();
+      const draft = await fetchR2ReleaseDraft({ tag: rawTag, includePrereleases: Boolean(rawTag) });
+      lastGithubSyncAt = Date.now();
+      let release = null;
+      if (draft.version && draft.artifacts.length > 0) {
+        release = publishRelease({
+          version: draft.version,
+          channel: draft.channel,
+          changelog_markdown: draft.changelog_markdown,
+          artifacts: draft.artifacts,
+        });
+      }
+      if (!rawTag && includePrereleases) {
+        try {
+          const betaDraft = await fetchR2ReleaseDraft({ tag: "", includePrereleases: true });
+          if (betaDraft.version && betaDraft.artifacts.length > 0 && betaDraft.channel === "beta") {
+            const betaRel = publishRelease({
+              version: betaDraft.version,
+              channel: "beta",
+              changelog_markdown: betaDraft.changelog_markdown,
+              artifacts: betaDraft.artifacts,
+            });
+            if (!release) release = betaRel;
+          }
+        } catch {
+          // Segue sem prerelease se não existir no R2
+        }
+      }
+      if (!release) return { ok: false, source: "cloudflare_r2", draft, release: null };
+      return { ok: true, source: "cloudflare_r2", draft, release };
+    };
+    inFlightGithubSync = runSync().finally(() => {
+      inFlightGithubSync = null;
+    });
+    return inFlightGithubSync;
+  }
+
+  if (options.enableAutoGithubSync && resolveR2Config().configured) {
+    void syncLatestFromR2({ includePrereleases: true }).catch(() => {});
+    const r2Timer = setInterval(() => {
+      void syncLatestFromR2({ includePrereleases: true }).catch(() => {});
+    }, AUTO_SYNC_INTERVAL_MS);
+    r2Timer.unref?.();
+  } else if (enableAutoGithubSync) {
     void syncLatestFromGithub({ repo: autoGithubRepo }).catch(() => {});
     const timer = setInterval(() => {
       void syncLatestFromGithub({ repo: autoGithubRepo }).catch(() => {});
@@ -561,11 +688,13 @@ export function createReleasesFeedRouter(hubApi, options = {}) {
   });
 
   router.get("/admin/releases", hubApi.requireAdmin, (_req, res) => {
+    const r2Configured = resolveR2Config().configured;
     return res.json({
       releases: listReleases(),
       default_github_repo: autoGithubRepo,
-      auto_sync_enabled: enableAutoGithubSync,
-      r2_configured: resolveR2Config().configured,
+      auto_sync_enabled: r2Configured ? Boolean(options.enableAutoGithubSync) : enableAutoGithubSync,
+      sync_source: r2Configured ? "cloudflare_r2" : "github",
+      r2_configured: r2Configured,
       public_downloads_enabled: isPublicDownloadsEnabled(),
     });
   });
@@ -579,28 +708,42 @@ export function createReleasesFeedRouter(hubApi, options = {}) {
     }
   });
 
-  router.post("/admin/releases/import-github", hubApi.requireAdmin, async (req, res) => {
+  const handleImportRelease = async (req, res) => {
     try {
-      const draft = await fetchGithubReleaseDraft({
-        repo: req.body?.repo || "",
-        tag: req.body?.tag || "",
-        includePrereleases: Boolean(req.body?.include_prereleases),
-      });
-      return res.json({ ok: true, draft });
+      const useR2 = resolveR2Config().configured && req.body?.source !== "github";
+      const draft = useR2
+        ? await fetchR2ReleaseDraft({
+            tag: req.body?.tag || "",
+            includePrereleases: Boolean(req.body?.include_prereleases || req.body?.tag),
+          })
+        : await fetchGithubReleaseDraft({
+            repo: req.body?.repo || "",
+            tag: req.body?.tag || "",
+            includePrereleases: Boolean(req.body?.include_prereleases),
+          });
+      return res.json({ ok: true, draft, source: useR2 ? "cloudflare_r2" : "github" });
     } catch (err) {
       const status = Number(err?.statusCode) || 500;
       return res.status(status).json({ error: err instanceof Error ? err.message : String(err) });
     }
-  });
+  };
 
-  router.post("/admin/releases/sync-github", hubApi.requireAdmin, async (req, res) => {
+  const handleSyncRelease = async (req, res) => {
     try {
-      const repo = String(req.body?.repo || autoGithubRepo).trim();
+      const useR2 = resolveR2Config().configured && req.body?.source !== "github";
       const tag = String(req.body?.tag || "").trim();
-      const synced = await syncLatestFromGithub({ repo, tag, includePrereleases: true });
+      const synced = useR2
+        ? await syncLatestFromR2({ tag, includePrereleases: true })
+        : await syncLatestFromGithub({
+            repo: String(req.body?.repo || autoGithubRepo).trim(),
+            tag,
+            includePrereleases: true,
+          });
       if (!synced.ok) {
         return res.status(400).json({
-          error: "Nenhuma release válida com artefatos foi encontrada nesse repositório/tag.",
+          error: useR2
+            ? "Nenhuma release válida encontrada no Cloudflare R2."
+            : "Nenhuma release válida com artefatos foi encontrada nesse repositório/tag.",
           draft: synced.draft,
         });
       }
@@ -609,7 +752,12 @@ export function createReleasesFeedRouter(hubApi, options = {}) {
       const status = Number(err?.statusCode) || 502;
       return res.status(status).json({ error: err instanceof Error ? err.message : String(err) });
     }
-  });
+  };
+
+  router.post("/admin/releases/import-github", hubApi.requireAdmin, handleImportRelease);
+  router.post("/admin/releases/import-r2", hubApi.requireAdmin, handleImportRelease);
+  router.post("/admin/releases/sync-github", hubApi.requireAdmin, handleSyncRelease);
+  router.post("/admin/releases/sync-r2", hubApi.requireAdmin, handleSyncRelease);
 
   router.post("/releases/sync-webhook", async (req, res) => {
     const expectedSecret = String(process.env.RELEASE_SYNC_SECRET || "").trim();
@@ -634,8 +782,12 @@ export function createReleasesFeedRouter(hubApi, options = {}) {
         const release = publishRelease(req.body);
         return res.json({ ok: true, release, source: "direct_manifest" });
       }
-      const repo = String(req.body?.repo || autoGithubRepo).trim();
       const tag = String(req.body?.tag || "").trim();
+      if (resolveR2Config().configured && req.body?.source !== "github") {
+        const syncedR2 = await syncLatestFromR2({ tag, includePrereleases: true });
+        return res.json(syncedR2);
+      }
+      const repo = String(req.body?.repo || autoGithubRepo).trim();
       const synced = await syncLatestFromGithub({ repo, tag, includePrereleases: true });
       return res.json(synced);
     } catch (err) {
@@ -650,6 +802,8 @@ export function createReleasesFeedRouter(hubApi, options = {}) {
     getLatestRelease,
     listReleases,
     syncLatestFromGithub,
+    syncLatestFromR2,
+    fetchR2ReleaseDraft,
     resolveDownloadUrlForArtifact,
     sendArtifactDownload,
   };

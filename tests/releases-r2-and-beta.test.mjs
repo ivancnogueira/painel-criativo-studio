@@ -22,7 +22,7 @@ describe("Cloudflare R2 Releases, Presigned URLs & Early Access SemVer (BLOCKER-
     for (const d of tempDirs) rmSync(d, { recursive: true, force: true });
   });
 
-  function startTestServer() {
+  function startTestServer(extraOpts = {}) {
     const dir = mkdtempSync(join(tmpdir(), "painel-r2-"));
     tempDirs.push(dir);
     const keys = crypto.generateKeyPairSync("ed25519", {
@@ -41,6 +41,7 @@ describe("Cloudflare R2 Releases, Presigned URLs & Early Access SemVer (BLOCKER-
         adminToken: "tok_admin_r2",
         sessionSecret: "sess_r2_test",
         enableNotificationRetryWorker: false,
+        ...extraOpts,
       },
     });
 
@@ -243,6 +244,90 @@ describe("Cloudflare R2 Releases, Presigned URLs & Early Access SemVer (BLOCKER-
       licenseHub.revokeLicenseByEmailOrKey({ licenseKey: licRow.license_key, status: "revoked" });
       const revokedDel = await fetch(`${baseUrl}/api/delivery/${licRow.delivery_token}/download/windows`, { redirect: "manual" });
       assert.equal(revokedDel.status, 403);
+    } finally {
+      for (const [k, v] of Object.entries(prevEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
+
+  it("Sincroniza e importa releases direto do bucket privado Cloudflare R2 quando repo GitHub estiver privado", async () => {
+    const prevEnv = {
+      S3_ENDPOINT: process.env.S3_ENDPOINT,
+      S3_REGION: process.env.S3_REGION,
+      S3_PRIVATE_BUCKET: process.env.S3_PRIVATE_BUCKET,
+      S3_ACCESS_KEY_ID: process.env.S3_ACCESS_KEY_ID,
+      S3_SECRET_ACCESS_KEY: process.env.S3_SECRET_ACCESS_KEY,
+      S3_KEY_PREFIX: process.env.S3_KEY_PREFIX,
+      S3_FORCE_PATH_STYLE: process.env.S3_FORCE_PATH_STYLE,
+    };
+
+    process.env.S3_ENDPOINT = "https://acc999demo.r2.cloudflarestorage.com";
+    process.env.S3_REGION = "auto";
+    process.env.S3_PRIVATE_BUCKET = "criativoos-priv-test";
+    process.env.S3_ACCESS_KEY_ID = "ak_test_999";
+    process.env.S3_SECRET_ACCESS_KEY = "sk_test_999";
+    process.env.S3_KEY_PREFIX = "criativoos";
+    process.env.S3_FORCE_PATH_STYLE = "false";
+
+    const mockFetch = async (url) => {
+      const target = String(url);
+      if (target.includes("list-type=2")) {
+        return new Response(
+          `<ListBucketResult><Contents><Key>criativoos/v1.3.0/release-manifest.json</Key></Contents><Contents><Key>criativoos/v1.3.0/CriativoOS-Setup-1.3.0.exe</Key></Contents></ListBucketResult>`,
+          { status: 200 },
+        );
+      }
+      if (target.endsWith("/criativoos-priv-test/criativoos/v1.3.0/release-manifest.json")) {
+        return new Response(
+          JSON.stringify({
+            version: "1.3.0",
+            channel: "stable",
+            artifacts: [
+              {
+                platform: "win32",
+                arch: "x64",
+                filename: "CriativoOS-Setup-1.3.0.exe",
+                sha256: "f".repeat(64),
+                size_bytes: 100000000,
+                r2_key: "v1.3.0/CriativoOS-Setup-1.3.0.exe",
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    try {
+      const { baseUrl } = await startTestServer({ fetchImpl: mockFetch });
+
+      const impRes = await fetch(`${baseUrl}/api/admin/releases/import-github`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer tok_admin_r2" },
+        body: JSON.stringify({ repo: "ivancnogueira/criativo-studio", tag: "" }),
+      });
+      assert.equal(impRes.status, 200);
+      const impJson = await impRes.json();
+      assert.equal(impJson.source, "cloudflare_r2");
+      assert.equal(impJson.draft.version, "1.3.0");
+      assert.equal(impJson.draft.artifacts[0].r2_key, "v1.3.0/CriativoOS-Setup-1.3.0.exe");
+
+      const syncRes = await fetch(`${baseUrl}/api/admin/releases/sync-github`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer tok_admin_r2" },
+        body: JSON.stringify({ repo: "ivancnogueira/criativo-studio", tag: "" }),
+      });
+      assert.equal(syncRes.status, 200);
+      const syncJson = await syncRes.json();
+      assert.equal(syncJson.ok, true);
+      assert.equal(syncJson.source, "cloudflare_r2");
+      assert.equal(syncJson.release.version, "1.3.0");
+
+      const latestPub = await (await fetch(`${baseUrl}/api/releases/public-latest`)).json();
+      assert.equal(latestPub.version, "v1.3.0");
     } finally {
       for (const [k, v] of Object.entries(prevEnv)) {
         if (v === undefined) delete process.env[k];

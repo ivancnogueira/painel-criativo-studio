@@ -46,24 +46,36 @@ registerView("releases", {
     let releases = store.get().releases || [];
     let defaultGithubRepo = "ivancnogueira/criativo-studio";
     let autoSyncEnabled = false;
+    let r2Configured = false;
     try {
       const meta = await api("/api/admin/releases");
       if (Array.isArray(meta?.releases)) releases = meta.releases;
       if (meta?.default_github_repo) defaultGithubRepo = meta.default_github_repo;
       autoSyncEnabled = Boolean(meta?.auto_sync_enabled);
+      r2Configured = Boolean(meta?.r2_configured);
     } catch {
       // mantém dados do store local caso a consulta falhe
     }
+
+    const badgeLabel = r2Configured
+      ? `Cloudflare R2 Privado: Ativo${autoSyncEnabled ? " (Auto-Sync 10 min)" : ""}`
+      : autoSyncEnabled
+        ? "Auto-Sync GitHub: Ativo (10 min)"
+        : "Auto-Sync GitHub: Desligado";
 
     root.innerHTML = `
       <div class="view-stack">
         <div class="view-header">
           <div>
             <h1>Releases & Versões</h1>
-            <p class="muted">Sincronize do GitHub em 1 clique, importe para revisar ou publique links/Hot-Bundles manuais.</p>
+            <p class="muted">${
+              r2Configured
+                ? "Sincronize direto do Cloudflare R2 privado em 1 clique, importe para revisar ou publique links/Hot-Bundles manuais."
+                : "Sincronize do GitHub em 1 clique, importe para revisar ou publique links/Hot-Bundles manuais."
+            }</p>
           </div>
-          <span class="pill ${autoSyncEnabled ? "pill-active" : "pill-warn"}">
-            ${autoSyncEnabled ? "Auto-Sync GitHub: Ativo (10 min)" : "Auto-Sync GitHub: Desligado"}
+          <span class="pill ${r2Configured || autoSyncEnabled ? "pill-active" : "pill-warn"}">
+            ${badgeLabel}
           </span>
         </div>
 
@@ -71,17 +83,17 @@ registerView("releases", {
           <div class="card-header row-between">
             <div>
               <h2>Importar & Publicar Release</h2>
-              <p class="muted">Use "Sincronizar e Publicar Agora" para publicar direto em 1 clique ou "Importar para Revisar" antes de salvar.</p>
+              <p class="muted">Use "Sincronizar e Publicar Agora" para publicar direto em 1 clique${r2Configured ? " (via Cloudflare R2)" : ""} ou "Importar para Revisar" antes de salvar.</p>
             </div>
           </div>
           <div class="grid-3 mb-8">
             <label class="field">
-              <span>Repositório (owner/repo)</span>
+              <span>${r2Configured ? "Origem (R2 / Repo referência)" : "Repositório (owner/repo)"}</span>
               <input type="text" id="gh-repo" value="${escapeHtml(defaultGithubRepo)}" placeholder="ivancnogueira/criativo-studio" />
             </label>
             <label class="field">
               <span>Tag (vazia = latest)</span>
-              <input type="text" id="gh-tag" placeholder="v1.0.6" />
+              <input type="text" id="gh-tag" placeholder="v1.3.0" />
             </label>
             <div class="field" style="justify-content:flex-end">
               <span>&nbsp;</span>
@@ -219,17 +231,20 @@ registerView("releases", {
       const btn = root.querySelector("#btn-sync-gh-now");
       if (btn) btn.disabled = true;
       try {
-        const res = await api("/api/admin/releases/sync-github", {
+        const res = await api(r2Configured ? "/api/admin/releases/sync-r2" : "/api/admin/releases/sync-github", {
           method: "POST",
           body: JSON.stringify({ repo, tag }),
         });
         const ver = res?.release?.version || res?.draft?.version || "?";
-        showToast(`Release v${ver} sincronizada e publicada automaticamente!`, "success");
+        showToast(
+          `Release v${ver} sincronizada (${res?.source === "cloudflare_r2" ? "Cloudflare R2" : "GitHub"}) e publicada automaticamente!`,
+          "success",
+        );
         await refreshDashboardData(["releases"]);
         releases = store.get().releases || [];
         renderTimeline(releases);
       } catch (err) {
-        showToast(`Erro ao sincronizar GitHub: ${err.message}`, "error");
+        showToast(`Erro ao sincronizar release: ${err.message}`, "error");
       } finally {
         if (btn) btn.disabled = false;
       }
@@ -238,9 +253,12 @@ registerView("releases", {
     root.querySelector("#btn-import-gh")?.addEventListener("click", async () => {
       const repo = root.querySelector("#gh-repo").value.trim();
       const tag = root.querySelector("#gh-tag").value.trim();
-      if (!repo) return showToast("Informe o repositório owner/repo.", "error");
+      if (!r2Configured && !repo) return showToast("Informe o repositório owner/repo.", "error");
       try {
-        const res = await api("/api/admin/releases/import-github", { method: "POST", body: JSON.stringify({ repo, tag }) });
+        const res = await api(r2Configured ? "/api/admin/releases/import-r2" : "/api/admin/releases/import-github", {
+          method: "POST",
+          body: JSON.stringify({ repo, tag }),
+        });
         const d = res.draft || {};
         root.querySelector("#rel-version").value = d.version || "";
         root.querySelector("#rel-channel").value = d.channel === "beta" ? "beta" : "stable";
@@ -248,7 +266,7 @@ registerView("releases", {
         root.querySelector("#rel-artifacts-json").value = JSON.stringify(d.artifacts || [], null, 2);
         showToast(`Release v${d.version || "?"} importada para revisão!`, "success");
       } catch (err) {
-        showToast(`Erro ao importar GitHub: ${err.message}`, "error");
+        showToast(`Erro ao importar release: ${err.message}`, "error");
       }
     });
 

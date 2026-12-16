@@ -275,6 +275,34 @@ export async function listObjectsInR2({
   return { ok: true, status: res.status, bucket: target.bucket, keys };
 }
 
+export async function getObjectFromR2({
+  objectKey,
+  bucket,
+  env = process.env,
+  fetchImpl = globalThis.fetch,
+} = {}) {
+  const cfg = resolveR2Config(env);
+  if (!cfg.configured) throw new Error("Armazenamento S3/R2 não configurado.");
+  const key = buildObjectKey(objectKey, cfg);
+  const target = resolveR2RequestTarget({ bucket: bucket || cfg.privateBucket, objectKey: key, cfg });
+  const headers = buildSignedHeaders({
+    method: "GET",
+    host: target.host,
+    canonicalUri: target.canonicalUri,
+    payloadHash: EMPTY_SHA256,
+    cfg,
+  });
+  const url = `${target.protocol}//${target.host}${target.canonicalUri}`;
+  const res = await fetchImpl(url, { method: "GET", headers });
+  const text = await res.text().catch(() => "");
+  if (!res.ok) {
+    const err = new Error(`R2 GetObject falhou (HTTP ${res.status})`);
+    err.statusCode = res.status;
+    throw err;
+  }
+  return { ok: true, status: res.status, bucket: target.bucket, objectKey: key, text };
+}
+
 export async function deleteObjectFromR2({
   objectKey,
   bucket,
