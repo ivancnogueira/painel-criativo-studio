@@ -85,16 +85,22 @@ if [[ -f "./produto.json" && -d "./apps/daemon" ]]; then
 else
   TMP_TAR="$(mktemp /tmp/criativo-vps-XXXXXX.tar.gz)"
   TMP_EXTRACT="$(mktemp -d /tmp/criativo-extract-XXXXXX)"
-  GITHUB_FALLBACK_TAR="https://github.com/ivancnogueira/criativo-studio/archive/refs/heads/main.tar.gz"
+  LICENSE_KEY="${CRIATIVO_LICENSE_KEY:-}"
   DOWNLOADED="false"
   if [[ "$HUB_URL" != *"[SEU_DOMINIO_HUB]"* ]]; then
-    if curl -fsSL "${HUB_URL%/}/api/releases/download/latest/vps-tarball" -o "$TMP_TAR" 2>/dev/null; then
+    CURL_ARGS=(-fsSL)
+    if [[ -n "$LICENSE_KEY" ]]; then
+      CURL_ARGS+=(-H "x-criativo-license-key: ${LICENSE_KEY}")
+    fi
+    if curl "${CURL_ARGS[@]}" "${HUB_URL%/}/api/releases/download/latest/vps-tarball" -o "$TMP_TAR" 2>/dev/null; then
       DOWNLOADED="true"
     fi
   fi
   if [[ "$DOWNLOADED" != "true" ]]; then
-    echo "    -> Pacote direto do Hub indisponível no momento; baixando repositório principal..."
-    curl -fsSL "$GITHUB_FALLBACK_TAR" -o "$TMP_TAR"
+    echo "Erro: não foi possível baixar o pacote VPS oficial a partir do Painel (${HUB_URL})." >&2
+    echo "Verifique CRIATIVO_HUB_URL e CRIATIVO_LICENSE_KEY ou execute o instalador dentro da pasta extraída do pacote." >&2
+    rm -rf "$TMP_TAR" "$TMP_EXTRACT"
+    exit 1
   fi
   tar -xzf "$TMP_TAR" -C "$TMP_EXTRACT"
   if [[ -f "$TMP_EXTRACT/package.json" ]]; then

@@ -305,6 +305,7 @@ export function createLicenseHub(options = {}) {
     whatsappDispatcher,
     analyticsService,
     logNotification: notificationService.logNotification,
+    resolveDynamicDownloadLinks: notificationService.resolveDynamicDownloadLinks,
     dispatchLicenseNotifications: notificationService.dispatchLicenseNotifications,
     processNotificationQueue: notificationService.processNotificationQueue,
     getPlanCatalog: plansManager.getPlanCatalog,
@@ -333,6 +334,7 @@ export function createLicenseHub(options = {}) {
   router.use(createServerClaimsRouter(hubApi));
   releasesFeed = createReleasesFeedRouter(hubApi, options);
   router.use(releasesFeed.router);
+  hubApi.releasesFeed = releasesFeed;
   hubApi.publishRelease = releasesFeed.publishRelease;
   hubApi.getLatestRelease = releasesFeed.getLatestRelease;
   hubApi.syncLatestReleaseFromGithub = releasesFeed.syncLatestFromGithub;

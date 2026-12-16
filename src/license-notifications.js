@@ -25,23 +25,42 @@ export function createLicenseNotificationService({
     );
   }
 
-  function resolveDynamicDownloadLinks() {
+  function resolveDynamicDownloadLinks(options = {}) {
     const releasesFeed = getReleasesFeed?.();
     const latest = releasesFeed?.getLatestRelease?.("stable");
     if (!latest || !Array.isArray(latest.artifacts) || latest.artifacts.length === 0) {
       return null;
     }
-    const findUrl = (predicate) => {
-      const hit = latest.artifacts.find((art) => art?.external_url && predicate(art));
-      return hit?.external_url || null;
+    const hubPublicBase = String(process.env.HUB_PUBLIC_URL || process.env.PAINEL_PUBLIC_URL || "https://painel.criativoaistudio.com.br")
+      .trim()
+      .replace(/\/+$/, "");
+    const allowPublicDownloads =
+      String(process.env.ALLOW_PUBLIC_DOWNLOADS ?? "true").trim().toLowerCase() !== "false";
+    const deliveryToken = String(options?.deliveryToken || "").trim();
+    const findUrl = (predicate, publicSlug) => {
+      const hit = latest.artifacts.find((art) => predicate(art));
+      if (!hit) return null;
+      if (hit.r2_key) {
+        if (!allowPublicDownloads && deliveryToken) {
+          return `${hubPublicBase}/api/delivery/${encodeURIComponent(deliveryToken)}/download/${publicSlug}`;
+        }
+        if (allowPublicDownloads) {
+          return `${hubPublicBase}/api/releases/public/${publicSlug}`;
+        }
+        return hit.external_url || null;
+      }
+      return hit.external_url || null;
     };
-    const windows = findUrl((a) => a.platform === "win32" && String(a.filename || "").toLowerCase().endsWith(".exe"));
+    const windows = findUrl(
+      (a) => a.platform === "win32" && String(a.filename || "").toLowerCase().endsWith(".exe"),
+      "windows",
+    );
     const macos =
-      findUrl((a) => a.platform === "darwin" && String(a.filename || "").toLowerCase().endsWith(".dmg")) ||
-      findUrl((a) => a.platform === "darwin" && String(a.filename || "").toLowerCase().endsWith(".zip"));
+      findUrl((a) => a.platform === "darwin" && String(a.filename || "").toLowerCase().endsWith(".dmg"), "macos") ||
+      findUrl((a) => a.platform === "darwin" && String(a.filename || "").toLowerCase().endsWith(".zip"), "macos-zip");
     const linux =
-      findUrl((a) => a.platform === "linux" && String(a.filename || "").toLowerCase().endsWith(".appimage")) ||
-      findUrl((a) => a.platform === "linux");
+      findUrl((a) => a.platform === "linux" && String(a.filename || "").toLowerCase().endsWith(".appimage"), "linux") ||
+      findUrl((a) => a.platform === "linux", "linux");
     if (!windows && !macos && !linux) return null;
     return { windows, macos, linux };
   }

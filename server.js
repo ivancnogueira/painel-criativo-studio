@@ -3,6 +3,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import fs from "node:fs";
 import { createLicenseHub } from "./src/license-hub.js";
+import { resolvePlatformArtifact } from "./src/releases-feed.js";
+import { resolveR2Config } from "./src/r2-storage.js";
 import { createSalesWebhooksRouter } from "./src/webhooks-sales.js";
 import { createIntegrationsWebhooksRouter } from "./src/webhooks-integrations.js";
 import { createMetaWebhookRelayRouter } from "./src/meta-webhook-relay.js";
@@ -82,6 +84,16 @@ export function createPainelApp(options = {}) {
     const catalog = licenseHub.getPlanCatalog();
     const planMeta = catalog[lic.plan_tier] || { nome_exibicao: lic.plan_tier };
     const isWorkshopTrial = lic.plan_tier === "workshop_trial_7d";
+    const latestStable = licenseHub.getLatestRelease?.("stable");
+    const hasR2StableArtifacts =
+      Boolean(latestStable?.artifacts?.some((a) => Boolean(a?.r2_key))) && resolveR2Config().configured;
+    const deliveryDownloads = hasR2StableArtifacts
+      ? {
+          windows: `/api/delivery/${encodeURIComponent(token)}/download/windows`,
+          macos: `/api/delivery/${encodeURIComponent(token)}/download/macos`,
+          linux: `/api/delivery/${encodeURIComponent(token)}/download/linux`,
+        }
+      : emailCfg.downloadLinks;
     return res.json({
       ok: true,
       delivery: {
@@ -98,7 +110,7 @@ export function createPainelApp(options = {}) {
         active_machines: devices.length,
         upgrades: lic.upgrades,
         expires_at: lic.expires_at,
-        download_links: emailCfg.downloadLinks,
+        download_links: deliveryDownloads,
         support_group_url: isWorkshopTrial
           ? emailCfg.workshopGroupUrl || emailCfg.supportGroupUrl || null
           : emailCfg.supportGroupUrl || null,
@@ -109,6 +121,34 @@ export function createPainelApp(options = {}) {
         is_workshop_trial: isWorkshopTrial,
       },
     });
+  });
+
+  app.get("/api/delivery/:token/download/:platform", (req, res) => {
+    const token = String(req.params.token || "").trim();
+    if (!token) return res.status(400).json({ error: "missing_token" });
+    const row = licenseHub.db.prepare(`SELECT * FROM licenses WHERE delivery_token = ? LIMIT 1;`).get(token);
+    if (!row) return res.status(404).json({ error: "not_found" });
+    const lic = licenseHub.findLicenseByKey(row.license_key);
+    if (!lic || lic.status !== "active") {
+      return res.status(403).json({
+        error: "license_inactive",
+        message: "Download indisponível: esta licença está revogada, expirada ou suspensa.",
+      });
+    }
+    if (lic.expires_at) {
+      const exp = Date.parse(lic.expires_at);
+      if (Number.isFinite(exp) && Date.now() > exp) {
+        return res.status(403).json({
+          error: "license_expired",
+          message: "Download indisponível: licença expirada.",
+        });
+      }
+    }
+    const latest = licenseHub.getLatestRelease?.("stable");
+    if (!latest) return res.status(404).json({ error: "no_release_published" });
+    const art = resolvePlatformArtifact(latest, req.params.platform);
+    if (!art) return res.status(404).json({ error: "artifact_not_found" });
+    return licenseHub.releasesFeed.sendArtifactDownload(res, latest.version, art);
   });
 
   app.use("/api", (_req, res) =>

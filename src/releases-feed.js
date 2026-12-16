@@ -3,6 +3,15 @@ import express from "express";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { createPresignedGetUrl, resolveR2Config } from "./r2-storage.js";
+import {
+  compareSemver,
+  inferPlatformFromAssetName,
+  isPrereleaseSemver,
+  normalizeArtifacts,
+  parseSha256SumsText,
+  sanitizeExternalHttpsUrl,
+} from "./releases-semver.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -36,79 +45,52 @@ function resolveInstallServerScript() {
   ].join("\n");
 }
 
-function sanitizeExternalHttpsUrl(rawUrl) {
-  if (typeof rawUrl !== "string") return undefined;
-  const trimmed = rawUrl.trim();
-  if (!trimmed) return undefined;
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== "https:") return undefined;
-    return parsed.toString();
-  } catch {
-    return undefined;
-  }
+function isPublicDownloadsEnabled() {
+  return String(process.env.ALLOW_PUBLIC_DOWNLOADS ?? "true").trim().toLowerCase() !== "false";
 }
 
-function normalizeArtifacts(rawArtifacts) {
-  if (!Array.isArray(rawArtifacts)) return [];
-  return rawArtifacts
-    .filter((a) => a && typeof a.filename === "string" && typeof a.sha256 === "string")
-    .map((a) => {
-      const externalUrl = sanitizeExternalHttpsUrl(a.external_url);
-      const installMode =
-        a.install_mode === "hot_bundle" || a.install_mode === "native_installer"
-          ? a.install_mode
-          : undefined;
-      return {
-        platform: a.platform || "vps-tarball",
-        arch: a.arch || "x64",
-        filename: path.basename(String(a.filename)),
-        sha256: String(a.sha256).trim().toLowerCase(),
-        size_bytes: Number(a.size_bytes) || 0,
-        download_path: a.download_path || "",
-        ...(externalUrl ? { external_url: externalUrl } : {}),
-        ...(installMode ? { install_mode: installMode } : {}),
-      };
-    });
+function resolveHubPublicBaseUrl(req) {
+  const fromEnv = String(process.env.HUB_PUBLIC_URL || process.env.PAINEL_PUBLIC_URL || "").trim().replace(/\/+$/, "");
+  if (fromEnv) return fromEnv;
+  if (req) {
+    const proto = String(req.headers?.["x-forwarded-proto"] || req.protocol || "https").split(",")[0].trim();
+    const host = String(req.headers?.["x-forwarded-host"] || req.get?.("host") || "").split(",")[0].trim();
+    if (host) return `${proto}://${host}`;
+  }
+  return "https://painel.criativoaistudio.com.br";
 }
 
-function inferPlatformFromAssetName(name) {
-  const lower = String(name || "").toLowerCase();
-  if (lower.endsWith(".exe") || lower.endsWith(".msi")) {
-    return { platform: "win32", arch: lower.includes("arm64") ? "arm64" : "x64", install_mode: "native_installer" };
+export function resolvePlatformArtifact(release, platformKey) {
+  const arts = Array.isArray(release?.artifacts) ? release.artifacts : [];
+  const key = String(platformKey || "").toLowerCase();
+  if (key === "windows" || key === "win32" || key === "win") {
+    return arts.find((a) => a.platform === "win32" && a.filename.toLowerCase().endsWith(".exe")) ||
+      arts.find((a) => a.platform === "win32");
   }
-  if (
-    lower.endsWith(".dmg") ||
-    (lower.endsWith(".zip") &&
-      (lower.includes("mac") || lower.includes("darwin") || lower.includes("universal")))
-  ) {
-    return {
-      platform: "darwin",
-      arch: lower.includes("universal") ? "universal" : lower.includes("arm64") ? "arm64" : "x64",
-      install_mode: "native_installer",
-    };
+  if (key === "macos" || key === "mac" || key === "darwin" || key === "dmg") {
+    return arts.find((a) => a.platform === "darwin" && a.filename.toLowerCase().endsWith(".dmg")) ||
+      arts.find((a) => a.platform === "darwin");
   }
-  if (lower.endsWith(".appimage") || lower.endsWith(".deb")) {
-    return { platform: "linux", arch: lower.includes("arm64") ? "arm64" : "x64", install_mode: "native_installer" };
+  if (key === "macos-zip" || key === "mac-zip") {
+    return arts.find((a) => a.platform === "darwin" && a.filename.toLowerCase().endsWith(".zip")) ||
+      arts.find((a) => a.platform === "darwin");
   }
-  if (lower.endsWith(".json") && lower.includes("update")) {
-    return { platform: "vps-tarball", arch: "universal", install_mode: "hot_bundle" };
+  if (key === "linux" || key === "appimage") {
+    return arts.find((a) => a.platform === "linux" && a.filename.toLowerCase().endsWith(".appimage")) ||
+      arts.find((a) => a.platform === "linux");
   }
-  if (lower.endsWith(".tar.gz") || lower.endsWith(".tgz")) {
-    return { platform: "vps-tarball", arch: "x64", install_mode: "native_installer" };
+  if (key === "linux-targz" || key === "linux-tar") {
+    return arts.find((a) => a.platform === "linux" && a.filename.toLowerCase().endsWith(".tar.gz")) ||
+      arts.find((a) => a.platform === "linux");
+  }
+  if (key === "vps-tarball" || key === "vps") {
+    return arts.find((a) => a.platform === "vps-tarball" && /\.(tar\.gz|tgz)$/i.test(a.filename)) ||
+      arts.find((a) => a.platform === "vps-tarball");
+  }
+  if (key === "checksums" || key === "sha256") {
+    return arts.find((a) => /sha256sums/i.test(a.filename));
   }
   return null;
-}
-
-function parseSha256SumsText(text) {
-  const map = new Map();
-  for (const line of String(text || "").split(/\r?\n/)) {
-    const m = line.trim().match(/^([a-fA-F0-9]{64})\s+\*?(.+)$/);
-    if (m) {
-      map.set(path.basename(m[2].trim()), m[1].toLowerCase());
-    }
-  }
-  return map;
 }
 
 export function createReleasesFeedRouter(hubApi, options = {}) {
@@ -118,7 +100,8 @@ export function createReleasesFeedRouter(hubApi, options = {}) {
   const fetchImpl = options.fetchImpl || globalThis.fetch;
   const autoGithubRepo =
     String(options.autoSyncGithubRepo || process.env.GITHUB_RELEASES_REPO || "ivancnogueira/criativo-studio").trim();
-  const enableAutoGithubSync = Boolean(options.enableAutoGithubSync);
+  const disableGithubSync = String(process.env.DISABLE_GITHUB_RELEASE_SYNC || "").trim() === "1";
+  const enableAutoGithubSync = Boolean(options.enableAutoGithubSync) && !disableGithubSync;
   const AUTO_SYNC_INTERVAL_MS = 10 * 60 * 1000;
   let lastGithubSyncAt = 0;
   let inFlightGithubSync = null;
@@ -161,29 +144,35 @@ export function createReleasesFeedRouter(hubApi, options = {}) {
     return row;
   }
 
+  function mapReleaseRow(row) {
+    return {
+      version: row.version,
+      published_at: row.published_at,
+      channel: row.channel,
+      changelog_markdown: row.changelog_markdown,
+      min_compatible_version: row.min_compatible_version || undefined,
+      artifacts: JSON.parse(row.artifacts_json || "[]"),
+    };
+  }
+
   function publishRelease({ version, channel = "stable", changelog_markdown = "", min_compatible_version = null, artifacts = [], hot_bundle = null }) {
     const cleanVer = String(version || "").trim().replace(/^v/i, "").replace(/[^a-zA-Z0-9._-]/g, "");
     if (!cleanVer) throw new Error("Versão da release é obrigatória.");
-    const cleanChannel = channel === "beta" ? "beta" : "stable";
+    const cleanChannel = channel === "beta" || isPrereleaseSemver(cleanVer) ? "beta" : "stable";
 
     let mergedArtifacts = Array.isArray(artifacts) ? [...artifacts] : [];
     if (hot_bundle) {
       let bundleObj = hot_bundle;
-      if (typeof bundleObj === "string") {
-        bundleObj = JSON.parse(bundleObj);
-      }
+      if (typeof bundleObj === "string") bundleObj = JSON.parse(bundleObj);
       if (!bundleObj || typeof bundleObj !== "object" || Array.isArray(bundleObj)) {
         throw new Error("Hot-bundle inválido: informe um JSON válido de atualização.");
       }
-      if (!bundleObj.version) {
-        bundleObj = { ...bundleObj, version: cleanVer };
-      }
+      if (!bundleObj.version) bundleObj = { ...bundleObj, version: cleanVer };
       const bundleFilename = `criativo-update-${cleanVer}.json`;
       const verDir = path.resolve(releasesDir, cleanVer);
       fs.mkdirSync(verDir, { recursive: true });
       const bundlePath = path.resolve(verDir, bundleFilename);
-      const bundleText = JSON.stringify(bundleObj, null, 2);
-      const bundleBuf = Buffer.from(bundleText, "utf8");
+      const bundleBuf = Buffer.from(JSON.stringify(bundleObj, null, 2), "utf8");
       fs.writeFileSync(bundlePath, bundleBuf);
       const bundleSha = crypto.createHash("sha256").update(bundleBuf).digest("hex");
 
@@ -203,10 +192,7 @@ export function createReleasesFeedRouter(hubApi, options = {}) {
       }));
 
       const hotPlatforms = new Set(hotEntries.map((h) => h.platform));
-      mergedArtifacts = [
-        ...hotEntries,
-        ...mergedArtifacts.filter((a) => !hotPlatforms.has(a.platform)),
-      ];
+      mergedArtifacts = [...hotEntries, ...mergedArtifacts.filter((a) => !hotPlatforms.has(a.platform))];
     }
 
     const normalized = normalizeArtifacts(mergedArtifacts).map((art) => ({
@@ -218,6 +204,7 @@ export function createReleasesFeedRouter(hubApi, options = {}) {
     }
     const publishedAt = new Date().toISOString();
 
+    // Preserva published_at original se a versão já existir para evitar alterar ordem temporal no histórico
     db.prepare(
       `INSERT INTO product_releases (version, channel, changelog_markdown, min_compatible_version, artifacts_json, published_at)
        VALUES (?, ?, ?, ?, ?, ?)
@@ -226,10 +213,11 @@ export function createReleasesFeedRouter(hubApi, options = {}) {
          changelog_markdown = excluded.changelog_markdown,
          min_compatible_version = excluded.min_compatible_version,
          artifacts_json = excluded.artifacts_json,
-         published_at = excluded.published_at;`,
+         published_at = COALESCE(NULLIF(product_releases.published_at, ''), excluded.published_at);`,
     ).run(cleanVer, cleanChannel, changelog_markdown, min_compatible_version, JSON.stringify(normalized), publishedAt);
 
-    return {
+    const savedRow = db.prepare(`SELECT * FROM product_releases WHERE version = ? LIMIT 1;`).get(cleanVer);
+    return savedRow ? mapReleaseRow(savedRow) : {
       version: cleanVer,
       channel: cleanChannel,
       changelog_markdown,
@@ -240,69 +228,64 @@ export function createReleasesFeedRouter(hubApi, options = {}) {
   }
 
   function listReleases(limit = 30) {
-    const rows = db.prepare(`SELECT * FROM product_releases ORDER BY published_at DESC LIMIT ?;`).all(limit);
-    return rows.map((r) => ({
-      version: r.version,
-      channel: r.channel,
-      changelog_markdown: r.changelog_markdown,
-      min_compatible_version: r.min_compatible_version || undefined,
-      published_at: r.published_at,
-      artifacts: JSON.parse(r.artifacts_json || "[]"),
-    }));
+    const rows = db.prepare(`SELECT * FROM product_releases;`).all().map(mapReleaseRow);
+    rows.sort((a, b) => compareSemver(b.version, a.version));
+    return rows.slice(0, Math.max(1, limit));
   }
 
   function getLatestRelease(channel = "stable") {
-    const row = db
-      .prepare(
-        `SELECT * FROM product_releases WHERE channel = ? OR ? = 'beta' ORDER BY published_at DESC LIMIT 1;`,
-      )
-      .get(channel === "beta" ? "beta" : "stable", channel);
-    if (!row) return null;
-    return {
-      version: row.version,
-      published_at: row.published_at,
-      channel: row.channel,
-      changelog_markdown: row.changelog_markdown,
-      min_compatible_version: row.min_compatible_version || undefined,
-      artifacts: JSON.parse(row.artifacts_json || "[]"),
-    };
+    const cleanChannel = channel === "beta" ? "beta" : "stable";
+    const rows = (
+      cleanChannel === "beta"
+        ? db.prepare(`SELECT * FROM product_releases;`).all()
+        : db.prepare(`SELECT * FROM product_releases WHERE channel = 'stable';`).all()
+    ).map(mapReleaseRow);
+    if (rows.length === 0) return null;
+    rows.sort((a, b) => compareSemver(b.version, a.version));
+    return rows[0];
   }
 
-  async function fetchGithubReleaseDraft({ repo, tag = "" }) {
-    const rawRepo = String(repo || "")
-      .trim()
-      .replace(/^https?:\/\/github\.com\//i, "")
-      .replace(/\.git$/i, "")
-      .replace(/\/+$/, "");
-    if (!/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(rawRepo)) {
-      const err = new Error("Informe o repositório no formato owner/repo ou URL do GitHub.");
-      err.statusCode = 400;
-      throw err;
+  function resolveDownloadUrlForArtifact(artifact, { expiresInSeconds = 900 } = {}) {
+    if (!artifact) return null;
+    const r2Cfg = resolveR2Config();
+    if (artifact.r2_key && r2Cfg.configured) {
+      return createPresignedGetUrl({
+        objectKey: artifact.r2_key,
+        bucket: artifact.r2_bucket || r2Cfg.privateBucket,
+        expiresInSeconds,
+        responseContentDisposition: `attachment; filename="${path.basename(artifact.filename || "CriativoOS")}"`,
+      });
     }
-    const rawTag = String(tag || "").trim();
-    const apiUrl = rawTag
-      ? `https://api.github.com/repos/${rawRepo}/releases/tags/${encodeURIComponent(rawTag)}`
-      : `https://api.github.com/repos/${rawRepo}/releases/latest`;
+    if (artifact.external_url) {
+      return artifact.external_url;
+    }
+    return null;
+  }
 
-    const headers = {
-      Accept: "application/vnd.github+json",
-      "User-Agent": "Criativo-AI-Studio-Painel/1.0",
-    };
-    if (process.env.GITHUB_TOKEN) {
-      headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
+  function sendArtifactDownload(res, version, artifact) {
+    const cleanVer = String(version || "").replace(/[^a-zA-Z0-9._-]/g, "");
+    const cleanName = path.basename(String(artifact?.filename || ""));
+    if (!cleanVer || !cleanName) {
+      return res.status(404).json({ error: "artifact_not_found" });
     }
+    const targetUrl = resolveDownloadUrlForArtifact(artifact, { expiresInSeconds: 900 });
+    if (targetUrl) {
+      return res.redirect(302, targetUrl);
+    }
+    const filePath = path.resolve(releasesDir, cleanVer, cleanName);
+    if (!filePath.startsWith(path.resolve(releasesDir)) || !fs.existsSync(filePath)) {
+      return res.status(404).json({ error: "artifact_not_found" });
+    }
+    const sha256 = crypto.createHash("sha256").update(fs.readFileSync(filePath)).digest("hex");
+    res.setHeader("X-Criativo-SHA256", sha256);
+    return res.download(filePath, cleanName);
+  }
 
-    const ghRes = await fetchImpl(apiUrl, { headers });
-    if (!ghRes.ok) {
-      const err = new Error(`GitHub API retornou HTTP ${ghRes.status} ao consultar ${rawRepo}.`);
-      err.statusCode = ghRes.status === 404 ? 404 : 502;
-      throw err;
-    }
-    const ghData = await ghRes.json();
-    const version = String(ghData.tag_name || "").replace(/^v/i, "").trim();
-    const channel = ghData.prerelease ? "beta" : "stable";
-    const changelogMarkdown = String(ghData.body || "").trim();
-    const assets = Array.isArray(ghData.assets) ? ghData.assets : [];
+  async function buildDraftFromGithubPayload(ghData) {
+    const version = String(ghData?.tag_name || "").replace(/^v/i, "").trim();
+    const channel = ghData?.prerelease || isPrereleaseSemver(version) ? "beta" : "stable";
+    const changelogMarkdown = String(ghData?.body || "").trim();
+    const assets = Array.isArray(ghData?.assets) ? ghData.assets : [];
 
     const shaMap = new Map();
     const checksumAsset = assets.find((a) =>
@@ -314,13 +297,12 @@ export function createReleasesFeedRouter(hubApi, options = {}) {
           headers: { "User-Agent": "Criativo-AI-Studio-Painel/1.0" },
         });
         if (sumRes.ok) {
-          const sumText = await sumRes.text();
-          for (const [k, v] of parseSha256SumsText(sumText)) {
+          for (const [k, v] of parseSha256SumsText(await sumRes.text())) {
             shaMap.set(k, v);
           }
         }
       } catch {
-        // Segue sem mapa de checksums se o download auxiliar falhar
+        // Segue sem mapa de checksums
       }
     }
 
@@ -329,12 +311,11 @@ export function createReleasesFeedRouter(hubApi, options = {}) {
       const inferred = inferPlatformFromAssetName(asset?.name);
       if (!inferred) continue;
       const cleanName = path.basename(String(asset.name));
-      const sha = shaMap.get(cleanName) || "";
       artifacts.push({
         platform: inferred.platform,
         arch: inferred.arch,
         filename: cleanName,
-        sha256: sha,
+        sha256: shaMap.get(cleanName) || "",
         size_bytes: Number(asset.size) || 0,
         external_url: sanitizeExternalHttpsUrl(asset.browser_download_url),
         install_mode: inferred.install_mode,
@@ -346,25 +327,91 @@ export function createReleasesFeedRouter(hubApi, options = {}) {
       channel,
       changelog_markdown: changelogMarkdown,
       artifacts,
-      tag_name: ghData.tag_name || null,
-      html_url: ghData.html_url || null,
+      tag_name: ghData?.tag_name || null,
+      html_url: ghData?.html_url || null,
     };
   }
 
-  async function syncLatestFromGithub({ repo = autoGithubRepo, tag = "" } = {}) {
+  async function fetchGithubReleaseDraft({ repo, tag = "", includePrereleases = false }) {
+    const rawRepo = String(repo || "")
+      .trim()
+      .replace(/^https?:\/\/github\.com\//i, "")
+      .replace(/\.git$/i, "")
+      .replace(/\/+$/, "");
+    if (!/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(rawRepo)) {
+      const err = new Error("Informe o repositório no formato owner/repo ou URL do GitHub.");
+      err.statusCode = 400;
+      throw err;
+    }
+    const headers = {
+      Accept: "application/vnd.github+json",
+      "User-Agent": "Criativo-AI-Studio-Painel/1.0",
+    };
+    if (process.env.GITHUB_TOKEN) headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
+
+    const rawTag = String(tag || "").trim();
+    if (rawTag) {
+      const ghRes = await fetchImpl(`https://api.github.com/repos/${rawRepo}/releases/tags/${encodeURIComponent(rawTag)}`, { headers });
+      if (!ghRes.ok) {
+        const err = new Error(`GitHub API retornou HTTP ${ghRes.status} ao consultar ${rawRepo}.`);
+        err.statusCode = ghRes.status === 404 ? 404 : 502;
+        throw err;
+      }
+      return buildDraftFromGithubPayload(await ghRes.json());
+    }
+
+    if (includePrereleases) {
+      const listRes = await fetchImpl(`https://api.github.com/repos/${rawRepo}/releases?per_page=10`, { headers });
+      if (listRes.ok) {
+        const listJson = await listRes.json().catch(() => null);
+        if (Array.isArray(listJson)) {
+          const candidates = listJson.filter((r) => r && !r.draft && r.tag_name);
+          candidates.sort((a, b) => compareSemver(b.tag_name, a.tag_name));
+          if (candidates[0]) return buildDraftFromGithubPayload(candidates[0]);
+        }
+      }
+    }
+
+    const ghRes = await fetchImpl(`https://api.github.com/repos/${rawRepo}/releases/latest`, { headers });
+    if (!ghRes.ok) {
+      const err = new Error(`GitHub API retornou HTTP ${ghRes.status} ao consultar ${rawRepo}.`);
+      err.statusCode = ghRes.status === 404 ? 404 : 502;
+      throw err;
+    }
+    return buildDraftFromGithubPayload(await ghRes.json());
+  }
+
+  async function syncLatestFromGithub({ repo = autoGithubRepo, tag = "", includePrereleases = true } = {}) {
     if (inFlightGithubSync) return inFlightGithubSync;
     const runSync = async () => {
-      const draft = await fetchGithubReleaseDraft({ repo, tag });
+      const draft = await fetchGithubReleaseDraft({ repo, tag, includePrereleases: false });
       lastGithubSyncAt = Date.now();
-      if (!draft.version || draft.artifacts.length === 0) {
-        return { ok: false, draft, release: null };
+      let release = null;
+      if (draft.version && draft.artifacts.length > 0) {
+        release = publishRelease({
+          version: draft.version,
+          channel: draft.channel,
+          changelog_markdown: draft.changelog_markdown,
+          artifacts: draft.artifacts,
+        });
       }
-      const release = publishRelease({
-        version: draft.version,
-        channel: draft.channel,
-        changelog_markdown: draft.changelog_markdown,
-        artifacts: draft.artifacts,
-      });
+      if (!tag && includePrereleases) {
+        try {
+          const betaDraft = await fetchGithubReleaseDraft({ repo, tag: "", includePrereleases: true });
+          if (betaDraft.version && betaDraft.artifacts.length > 0 && betaDraft.channel === "beta") {
+            const betaRel = publishRelease({
+              version: betaDraft.version,
+              channel: "beta",
+              changelog_markdown: betaDraft.changelog_markdown,
+              artifacts: betaDraft.artifacts,
+            });
+            if (!release) release = betaRel;
+          }
+        } catch {
+          // Segue sem prerelease se listagem falhar
+        }
+      }
+      if (!release) return { ok: false, draft, release: null };
       return { ok: true, draft, release };
     };
     inFlightGithubSync = runSync().finally(() => {
@@ -386,6 +433,56 @@ export function createReleasesFeedRouter(hubApi, options = {}) {
   router.get("/releases/install-server.sh", (_req, res) => {
     res.setHeader("Content-Type", "text/x-shellscript; charset=utf-8");
     res.send(resolveInstallServerScript());
+  });
+
+  router.get("/releases/public-latest", (req, res) => {
+    const latest = getLatestRelease("stable");
+    if (!latest) return res.status(404).json({ error: "no_release_published" });
+    const baseUrl = resolveHubPublicBaseUrl(req);
+    const enabled = isPublicDownloadsEnabled();
+    const entry = (slug, art) =>
+      art
+        ? {
+            filename: art.filename,
+            size_bytes: art.size_bytes || null,
+            sha256: art.sha256 || null,
+            url: enabled ? `${baseUrl}/api/releases/public/${slug}` : null,
+          }
+        : null;
+
+    return res.json({
+      ok: true,
+      product: "CriativoOS",
+      version: `v${latest.version}`,
+      cleanVersion: latest.version,
+      channel: latest.channel,
+      publishedAt: latest.published_at,
+      public_downloads_enabled: enabled,
+      downloads: enabled
+        ? {
+            windows: entry("windows", resolvePlatformArtifact(latest, "windows")),
+            macDmg: entry("macos", resolvePlatformArtifact(latest, "macos")),
+            macZip: entry("macos-zip", resolvePlatformArtifact(latest, "macos-zip")),
+            linuxAppImage: entry("linux", resolvePlatformArtifact(latest, "linux")),
+            linuxTarGz: entry("linux-targz", resolvePlatformArtifact(latest, "linux-targz")),
+            checksums: entry("checksums", resolvePlatformArtifact(latest, "checksums")),
+          }
+        : null,
+    });
+  });
+
+  router.get("/releases/public/:platform", (req, res) => {
+    if (!isPublicDownloadsEnabled()) {
+      return res.status(403).json({
+        error: "public_downloads_disabled",
+        message: "Downloads públicos desabilitados. Baixe pelo link da sua Central de Entrega ou Painel.",
+      });
+    }
+    const latest = getLatestRelease("stable");
+    if (!latest) return res.status(404).json({ error: "no_release_published" });
+    const art = resolvePlatformArtifact(latest, req.params.platform);
+    if (!art) return res.status(404).json({ error: "artifact_not_found" });
+    return sendArtifactDownload(res, latest.version, art);
   });
 
   router.get("/releases/latest", async (req, res) => {
@@ -412,7 +509,8 @@ export function createReleasesFeedRouter(hubApi, options = {}) {
   router.get("/releases/latest.yml", (req, res) => {
     const lic = verifyActiveLicenseHeader(req, res);
     if (!lic) return;
-    const latest = getLatestRelease("stable");
+    const channel = req.query.channel === "beta" ? "beta" : "stable";
+    const latest = getLatestRelease(channel);
     if (!latest) return res.status(404).send("no release");
     const winArt = latest.artifacts.find((a) => a.platform === "win32") || latest.artifacts[0];
     const yml = [
@@ -428,21 +526,32 @@ export function createReleasesFeedRouter(hubApi, options = {}) {
   router.get("/releases/download/:version/:artifact", (req, res) => {
     const lic = verifyActiveLicenseHeader(req, res);
     if (!lic) return;
-    const cleanVer = String(req.params.version || "").replace(/[^a-zA-Z0-9._-]/g, "");
+    const rawVer = String(req.params.version || "").trim().replace(/^v/i, "");
     const cleanArtifact = path.basename(String(req.params.artifact || ""));
-    if (!cleanVer || !cleanArtifact) return res.status(400).json({ error: "invalid_artifact" });
+    if (!rawVer || !cleanArtifact) return res.status(400).json({ error: "invalid_artifact" });
 
-    // Verifica se o artefato está vinculado a uma URL externa (ex: GitHub Release asset) e redireciona com segurança
-    const relRow = db.prepare(`SELECT artifacts_json FROM product_releases WHERE version = ?;`).get(cleanVer);
-    if (relRow) {
-      const arts = JSON.parse(relRow.artifacts_json || "[]");
-      const found = arts.find((a) => a.filename === cleanArtifact);
-      if (found?.external_url) {
-        return res.redirect(302, found.external_url);
-      }
+    let targetVer = rawVer.replace(/[^a-zA-Z0-9._-]/g, "");
+    let arts = [];
+    if (targetVer === "latest") {
+      const latest = getLatestRelease("stable");
+      if (!latest) return res.status(404).json({ error: "no_release_published" });
+      targetVer = latest.version;
+      arts = latest.artifacts;
+    } else {
+      const relRow = db.prepare(`SELECT artifacts_json FROM product_releases WHERE version = ?;`).get(targetVer);
+      if (relRow) arts = JSON.parse(relRow.artifacts_json || "[]");
     }
 
-    const filePath = path.resolve(releasesDir, cleanVer, cleanArtifact);
+    const found =
+      cleanArtifact === "vps-tarball"
+        ? resolvePlatformArtifact({ artifacts: arts }, "vps-tarball")
+        : arts.find((a) => a.filename === cleanArtifact);
+
+    if (found) {
+      return sendArtifactDownload(res, targetVer, found);
+    }
+
+    const filePath = path.resolve(releasesDir, targetVer, cleanArtifact);
     if (!filePath.startsWith(path.resolve(releasesDir)) || !fs.existsSync(filePath)) {
       return res.status(404).json({ error: "artifact_not_found" });
     }
@@ -456,6 +565,8 @@ export function createReleasesFeedRouter(hubApi, options = {}) {
       releases: listReleases(),
       default_github_repo: autoGithubRepo,
       auto_sync_enabled: enableAutoGithubSync,
+      r2_configured: resolveR2Config().configured,
+      public_downloads_enabled: isPublicDownloadsEnabled(),
     });
   });
 
@@ -473,6 +584,7 @@ export function createReleasesFeedRouter(hubApi, options = {}) {
       const draft = await fetchGithubReleaseDraft({
         repo: req.body?.repo || "",
         tag: req.body?.tag || "",
+        includePrereleases: Boolean(req.body?.include_prereleases),
       });
       return res.json({ ok: true, draft });
     } catch (err) {
@@ -485,7 +597,7 @@ export function createReleasesFeedRouter(hubApi, options = {}) {
     try {
       const repo = String(req.body?.repo || autoGithubRepo).trim();
       const tag = String(req.body?.tag || "").trim();
-      const synced = await syncLatestFromGithub({ repo, tag });
+      const synced = await syncLatestFromGithub({ repo, tag, includePrereleases: true });
       if (!synced.ok) {
         return res.status(400).json({
           error: "Nenhuma release válida com artefatos foi encontrada nesse repositório/tag.",
@@ -518,9 +630,13 @@ export function createReleasesFeedRouter(hubApi, options = {}) {
     }
 
     try {
+      if (req.body?.version && Array.isArray(req.body?.artifacts)) {
+        const release = publishRelease(req.body);
+        return res.json({ ok: true, release, source: "direct_manifest" });
+      }
       const repo = String(req.body?.repo || autoGithubRepo).trim();
       const tag = String(req.body?.tag || "").trim();
-      const synced = await syncLatestFromGithub({ repo, tag });
+      const synced = await syncLatestFromGithub({ repo, tag, includePrereleases: true });
       return res.json(synced);
     } catch (err) {
       const status = Number(err?.statusCode) || 502;
@@ -528,5 +644,13 @@ export function createReleasesFeedRouter(hubApi, options = {}) {
     }
   });
 
-  return { router, publishRelease, getLatestRelease, listReleases, syncLatestFromGithub };
+  return {
+    router,
+    publishRelease,
+    getLatestRelease,
+    listReleases,
+    syncLatestFromGithub,
+    resolveDownloadUrlForArtifact,
+    sendArtifactDownload,
+  };
 }

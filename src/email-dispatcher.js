@@ -459,13 +459,16 @@ export function createEmailDispatcher({
   transportFactory,
   resolveDynamicDownloadLinks,
 }) {
-  function resolveDownloadLinks() {
+  function resolveDownloadLinks(license = null) {
     const useManual = Boolean(vault.getSetting("use_manual_download_links", false));
     const saved = vault.getSetting("download_links", null);
     if (useManual && !isLegacyOrEmptyDownloadLinks(saved)) {
       return saved;
     }
-    const dynamicLinks = typeof resolveDynamicDownloadLinks === "function" ? resolveDynamicDownloadLinks() : null;
+    const dynamicLinks =
+      typeof resolveDynamicDownloadLinks === "function"
+        ? resolveDynamicDownloadLinks({ deliveryToken: license?.delivery_token || null })
+        : null;
     if (dynamicLinks && (dynamicLinks.windows || dynamicLinks.macos || dynamicLinks.linux)) {
       return {
         windows: dynamicLinks.windows || DEFAULT_DOWNLOAD_LINKS.windows,
@@ -630,7 +633,7 @@ export function createEmailDispatcher({
 
     const msg = buildLicenseEmailPayload({
       license,
-      downloadLinks: cfg.downloadLinks,
+      downloadLinks: resolveDownloadLinks(license),
       painelUrl: cfg.painelUrl,
       eventType,
       supportGroupUrl: cfg.supportGroupUrl,
