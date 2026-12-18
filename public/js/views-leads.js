@@ -306,7 +306,7 @@ registerView("leads", {
                 ? `<div class="empty-state-card" style="padding:28px;">
                     <div class="empty-state-icon">🧲</div>
                     <h2 style="margin:0;font-size:17px;">Nenhum lead capturado ainda</h2>
-                    <p class="muted" style="max-width:52ch;">Crie um webhook na aba <strong>Webhooks CriativoOS</strong> e configure <code>FOLHA_PERSONAGEM_WEBHOOK_URL</code> no <code>criativoos-site</code> para receber leads automaticamente.</p>
+                    <p class="muted" style="max-width:52ch;">Crie um webhook na aba <strong>Webhooks CriativoOS</strong>. No modo estático (Vite / Hostinger) o <code>criativoos-site</code> envia direto para <code>/api/leads/public/&lt;slug&gt;</code> sem expor o token; no modo Express use <code>FOLHA_PERSONAGEM_WEBHOOK_URL</code>.</p>
                     <button type="button" class="btn btn-primary btn-sm mt-8" id="btn-empty-go-wh">Configurar Webhook CriativoOS</button>
                   </div>`
                 : `<div class="table-scroll">
@@ -478,7 +478,7 @@ registerView("leads", {
             <div class="row-between" style="flex-wrap:wrap;gap:12px;margin-bottom:14px;">
               <div>
                 <h2 style="margin:0;font-size:16px;">Webhooks CriativoOS para Captura de Leads</h2>
-                <p class="muted" style="margin:4px 0 0;font-size:13px;">Gere um webhook para cada ferramenta ou página (ex.: Folha de Personagem 8K) e cole a variável <code>FOLHA_PERSONAGEM_WEBHOOK_URL</code> na Hostinger do <code>criativoos-site</code>.</p>
+                <p class="muted" style="margin:4px 0 0;font-size:13px;">No modo estático (Hostinger preset <strong>Vite</strong>), o <code>criativoos-site</code> envia direto para o endpoint público com CORS e proteção de origem (sem expor o token no navegador). Use a URL com token apenas em servidor Express, VPS ou automações.</p>
               </div>
               <button type="button" class="btn btn-primary btn-sm" id="btn-create-wh-inline">+ Criar Webhook</button>
             </div>
@@ -507,8 +507,20 @@ registerView("leads", {
 
                             ${wh.description ? `<p class="muted" style="margin:0;font-size:12.5px;">${escapeHtml(wh.description)}</p>` : ""}
 
+                            ${
+                              wh.public_url
+                                ? `<label class="field" style="gap:4px;">
+                                    <span style="font-size:11.5px;">Endpoint Direto (Vite Estático / Hostinger, sem token no navegador)</span>
+                                    <div class="gateway-url-row">
+                                      <input type="text" readonly value="${escapeHtml(wh.public_url)}" aria-label="URL pública ${escapeHtml(wh.name)}" />
+                                      <button type="button" class="btn btn-secondary btn-sm" data-copy-wh="${escapeHtml(wh.public_url)}">Copiar URL</button>
+                                    </div>
+                                  </label>`
+                                : ""
+                            }
+
                             <label class="field" style="gap:4px;">
-                              <span style="font-size:11.5px;">URL do Webhook (POST)</span>
+                              <span style="font-size:11.5px;">URL do Webhook Autenticado (POST Servidor / n8n)</span>
                               <div class="gateway-url-row">
                                 <input type="text" readonly value="${escapeHtml(wh.webhook_url)}" aria-label="URL ${escapeHtml(wh.name)}" />
                                 <button type="button" class="btn btn-secondary btn-sm" data-copy-wh="${escapeHtml(wh.webhook_url)}">Copiar URL</button>
@@ -516,7 +528,7 @@ registerView("leads", {
                             </label>
 
                             <label class="field" style="gap:4px;">
-                              <span style="font-size:11.5px;">Variável pronta para .env / Hostinger</span>
+                              <span style="font-size:11.5px;">Variável para .env (apenas modo Express / Docker / VPS)</span>
                               <div class="gateway-url-row">
                                 <input type="text" readonly value="${escapeHtml(wh.env_var_line)}" aria-label="ENV ${escapeHtml(wh.name)}" />
                                 <button type="button" class="btn btn-secondary btn-sm" data-copy-env="${escapeHtml(wh.env_var_line)}">Copiar .env</button>

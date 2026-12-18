@@ -254,4 +254,136 @@ describe("Painel CriativoOS — Webhooks de Captura e Gestão de Leads", () => {
     });
     assert.equal(delWhRes.status, 200);
   });
+
+  it("suporta captura pública direta para SPA estática (Vite) com CORS, origem restrita, honeypot e pausa", async () => {
+    const { baseUrl } = await startTestServer();
+    const cookie = await loginAsAdmin(baseUrl);
+
+    const createWhRes = await fetch(`${baseUrl}/api/admin/lead-webhooks`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: cookie },
+      body: JSON.stringify({
+        name: "Folha de Personagem 8K",
+        source_tag: "folha-de-personagem-8k",
+        description: "Captura direta Vite estático",
+      }),
+    });
+    assert.equal(createWhRes.status, 201);
+    const { webhook } = await createWhRes.json();
+    assert.ok(webhook.public_url.endsWith("/api/leads/public/folha-de-personagem-8k"));
+
+    const publicPath = `/api/leads/public/${webhook.slug}`;
+
+    // Preflight CORS permitido
+    const optOk = await fetch(`${baseUrl}${publicPath}`, {
+      method: "OPTIONS",
+      headers: { Origin: "https://criativoos.com.br" },
+    });
+    assert.equal(optOk.status, 204);
+    assert.equal(optOk.headers.get("access-control-allow-origin"), "https://criativoos.com.br");
+    assert.match(optOk.headers.get("access-control-allow-methods") || "", /POST/);
+
+    // Preflight CORS bloqueado para origem desconhecida
+    const optBad = await fetch(`${baseUrl}${publicPath}`, {
+      method: "OPTIONS",
+      headers: { Origin: "https://evil.example" },
+    });
+    assert.equal(optBad.status, 403);
+
+    // Sem Origin / Referer -> bloqueado (exige token no webhook tradicional)
+    const noOrigin = await fetch(`${baseUrl}${publicPath}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Lead Sem Origin",
+        email: "sem.origin@exemplo.invalid",
+        whatsapp: "(11) 90000-0010",
+      }),
+    });
+    assert.equal(noOrigin.status, 403);
+
+    // Origem externa não autorizada -> bloqueado
+    const badOrigin = await fetch(`${baseUrl}${publicPath}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "https://evil.example",
+      },
+      body: JSON.stringify({
+        name: "Lead Origem Ruim",
+        email: "bad.origin@exemplo.invalid",
+        whatsapp: "(11) 90000-0011",
+      }),
+    });
+    assert.equal(badOrigin.status, 403);
+
+    // Honeypot preenchido -> ignora sem gravar
+    const botRes = await fetch(`${baseUrl}${publicPath}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "https://criativoos.com.br",
+      },
+      body: JSON.stringify({
+        name: "Bot Spam",
+        email: "bot@exemplo.invalid",
+        whatsapp: "(11) 90000-0012",
+        website: "https://spam.example",
+      }),
+    });
+    assert.equal(botRes.status, 200);
+    const botJson = await botRes.json();
+    assert.equal(botJson.ignored, true);
+
+    // Captura válida a partir do domínio oficial sem expor token
+    const okRes = await fetch(`${baseUrl}${publicPath}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "https://criativoos.com.br",
+      },
+      body: JSON.stringify({
+        name: "Lead Vite Direto",
+        email: "vite.direto@exemplo.invalid",
+        whatsapp: "(11) 90000-0013",
+        asset_label: "PERSONAGEM VITE 8K",
+        page_path: "/folha-de-personagem",
+        lang: "pt",
+        slots_loaded: 7,
+      }),
+    });
+    assert.equal(okRes.status, 201);
+    assert.equal(okRes.headers.get("access-control-allow-origin"), "https://criativoos.com.br");
+    const okJson = await okRes.json();
+    assert.equal(okJson.ok, true);
+    assert.equal(okJson.created, true);
+
+    // Confere que o bot não entrou na base e o lead legítimo entrou
+    const listRes = await fetch(`${baseUrl}/api/admin/leads`, {
+      headers: { Cookie: cookie },
+    });
+    const listJson = await listRes.json();
+    assert.equal(listJson.leads.length, 1);
+    assert.equal(listJson.leads[0].email_lower, "vite.direto@exemplo.invalid");
+
+    // Pausar webhook bloqueia a rota pública também
+    await fetch(`${baseUrl}/api/admin/lead-webhooks/${webhook.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Cookie: cookie },
+      body: JSON.stringify({ is_active: false }),
+    });
+    const pausedRes = await fetch(`${baseUrl}${publicPath}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "https://criativoos.com.br",
+      },
+      body: JSON.stringify({
+        name: "Lead Pausado",
+        email: "pausado@exemplo.invalid",
+        whatsapp: "(11) 90000-0014",
+      }),
+    });
+    assert.equal(pausedRes.status, 403);
+  });
 });

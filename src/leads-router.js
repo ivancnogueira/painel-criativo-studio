@@ -3,6 +3,82 @@ import express from "express";
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const VALID_LEAD_STATUSES = new Set(["novo", "contatado", "qualificado", "convertido", "arquivado"]);
+const DEFAULT_PUBLIC_LEAD_ORIGINS = [
+  "https://criativoos.com.br",
+  "https://www.criativoos.com.br",
+];
+const OFFICIAL_SUBDOMAIN_ORIGIN_RE = /^https:\/\/([a-z0-9-]+\.)?criativoos\.com\.br$/i;
+const LOCALHOST_ORIGIN_RE = /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i;
+const RATE_LIMIT_WINDOW_MS = 60_000;
+const RATE_LIMIT_MAX_PER_IP = 20;
+const RATE_LIMIT_MAX_PER_EMAIL_SLUG = 6;
+const RATE_LIMIT_MAX_KEYS = 2000;
+
+function normalizeOrigin(raw) {
+  return String(raw || "").trim().replace(/\/+$/, "").toLowerCase();
+}
+
+function getAllowedLeadOrigins() {
+  const configured = String(process.env.LEADS_ALLOWED_ORIGINS || "")
+    .split(",")
+    .map((item) => normalizeOrigin(item))
+    .filter(Boolean);
+  return new Set([...DEFAULT_PUBLIC_LEAD_ORIGINS.map(normalizeOrigin), ...configured]);
+}
+
+function isAllowedLeadOrigin(rawOrigin) {
+  const origin = normalizeOrigin(rawOrigin);
+  if (!origin) return false;
+  if (getAllowedLeadOrigins().has(origin)) return true;
+  if (OFFICIAL_SUBDOMAIN_ORIGIN_RE.test(origin)) return true;
+  if (LOCALHOST_ORIGIN_RE.test(origin)) return true;
+  return false;
+}
+
+function extractRequestOrigin(req) {
+  const origin = String(req.headers.origin || "").trim();
+  if (origin) return origin;
+  const referer = String(req.headers.referer || "").trim();
+  if (!referer) return "";
+  try {
+    return new URL(referer).origin;
+  } catch {
+    return "";
+  }
+}
+
+function applyLeadCorsHeaders(req, res, explicitOrigin = null) {
+  const candidate = normalizeOrigin(explicitOrigin || req.headers.origin || "");
+  if (!candidate || !isAllowedLeadOrigin(candidate)) return false;
+  res.setHeader("Access-Control-Allow-Origin", candidate);
+  res.setHeader("Vary", "Origin");
+  res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Accept, X-Webhook-Token");
+  res.setHeader("Access-Control-Max-Age", "86400");
+  return true;
+}
+
+function createRateLimiter(maxHits, windowMs) {
+  const buckets = new Map();
+  return function check(key) {
+    const now = Date.now();
+    if (buckets.size > RATE_LIMIT_MAX_KEYS) {
+      for (const [entryKey, entry] of buckets.entries()) {
+        if (now > entry.resetAt) buckets.delete(entryKey);
+      }
+    }
+    const existing = buckets.get(key);
+    if (!existing || now > existing.resetAt) {
+      buckets.set(key, { count: 1, resetAt: now + windowMs });
+      return true;
+    }
+    if (existing.count >= maxHits) {
+      return false;
+    }
+    existing.count += 1;
+    return true;
+  };
+}
 
 function safeEqualText(a, b) {
   const bufA = Buffer.from(String(a || ""), "utf8");
@@ -64,7 +140,9 @@ function buildPublicBaseUrl(req) {
 
 function serializeLeadWebhook(row, req, actualCountMap = null) {
   const base = buildPublicBaseUrl(req);
-  const webhookUrl = `${base}/api/webhooks/leads/${encodeURIComponent(row.slug)}?token=${encodeURIComponent(row.url_token)}`;
+  const encodedSlug = encodeURIComponent(row.slug);
+  const webhookUrl = `${base}/api/webhooks/leads/${encodedSlug}?token=${encodeURIComponent(row.url_token)}`;
+  const publicUrl = `${base}/api/leads/public/${encodedSlug}`;
   const actualCount = actualCountMap ? (actualCountMap.get(row.id) ?? 0) : Number(row.leads_count || 0);
   return {
     id: row.id,
@@ -80,6 +158,7 @@ function serializeLeadWebhook(row, req, actualCountMap = null) {
     created_at: row.created_at,
     updated_at: row.updated_at,
     webhook_url: webhookUrl,
+    public_url: publicUrl,
     env_var_line: `FOLHA_PERSONAGEM_WEBHOOK_URL=${webhookUrl}`,
   };
 }
@@ -161,11 +240,225 @@ function parseMetadataJson(raw) {
   }
 }
 
+function ingestLeadForWebhook({ db, webhook, req, res, checkEmailRateLimit = null }) {
+  const body = req.body && typeof req.body === "object" ? req.body : {};
+  const honeypot = String(body.website || body.company_website || "").trim();
+  if (honeypot) {
+    return res.status(200).json({ ok: true, created: false, ignored: true });
+  }
+
+  const name = String(body.name || "").trim().slice(0, 140);
+  const email = String(body.email || "").trim().slice(0, 180);
+  const emailLower = email.toLowerCase();
+  const { text: whatsapp, digits: whatsappDigits } = normalizeWhatsapp(body.whatsapp || body.phone);
+
+  if (name.length < 2 || !EMAIL_RE.test(emailLower) || whatsappDigits.length < 8) {
+    return res.status(400).json({
+      error: "validation_error",
+      message: "Nome, e-mail e WhatsApp são obrigatórios.",
+    });
+  }
+
+  if (checkEmailRateLimit && !checkEmailRateLimit(`${webhook.slug}:${emailLower}`)) {
+    return res.status(429).json({
+      error: "rate_limited",
+      message: "Muitas tentativas seguidas para este e-mail. Aguarde um minuto e tente novamente.",
+    });
+  }
+
+  const sourceTag = normalizeSourceTag(body.source_tag || webhook.source_tag, webhook.source_tag);
+  const pagePath = body.page_path ? String(body.page_path).trim().slice(0, 200) : null;
+  const assetLabel = body.asset_label ? String(body.asset_label).trim().slice(0, 200) : null;
+  const utmSource = body.utm_source ? String(body.utm_source).trim().slice(0, 120) : null;
+  const utmMedium = body.utm_medium ? String(body.utm_medium).trim().slice(0, 120) : null;
+  const utmCampaign = body.utm_campaign ? String(body.utm_campaign).trim().slice(0, 120) : null;
+
+  let metadataObj = {};
+  if (body.metadata && typeof body.metadata === "object" && !Array.isArray(body.metadata)) {
+    metadataObj = body.metadata;
+  } else {
+    const extra = {};
+    if (body.lang) extra.lang = String(body.lang).slice(0, 16);
+    if (body.slots_loaded !== undefined) extra.slots_loaded = Number(body.slots_loaded) || 0;
+    metadataObj = extra;
+  }
+  const metadataJson = JSON.stringify(metadataObj).slice(0, 4000);
+  const nowIso = new Date().toISOString();
+
+  const existing = db
+    .prepare(`SELECT * FROM leads WHERE email_lower = ? AND source_tag = ? LIMIT 1;`)
+    .get(emailLower, sourceTag);
+
+  let savedLead;
+  let created = false;
+
+  if (existing) {
+    const prevMeta = parseMetadataJson(existing.metadata_json);
+    const mergedMeta = JSON.stringify({ ...prevMeta, ...metadataObj }).slice(0, 4000);
+    db.prepare(
+      `UPDATE leads
+       SET webhook_id = ?,
+           name = ?,
+           email = ?,
+           whatsapp = ?,
+           page_path = coalesce(?, page_path),
+           asset_label = coalesce(?, asset_label),
+           utm_source = coalesce(?, utm_source),
+           utm_medium = coalesce(?, utm_medium),
+           utm_campaign = coalesce(?, utm_campaign),
+           downloads_count = downloads_count + 1,
+           metadata_json = ?,
+           last_seen_at = ?,
+           updated_at = ?
+       WHERE id = ?;`,
+    ).run(
+      webhook.id,
+      name,
+      email,
+      whatsapp,
+      pagePath,
+      assetLabel,
+      utmSource,
+      utmMedium,
+      utmCampaign,
+      mergedMeta,
+      nowIso,
+      nowIso,
+      existing.id,
+    );
+    savedLead = db.prepare(`SELECT * FROM leads WHERE id = ?;`).get(existing.id);
+  } else {
+    created = true;
+    const leadId = `lead_${crypto.randomBytes(8).toString("hex")}`;
+    db.prepare(
+      `INSERT INTO leads (
+        id, webhook_id, name, email, email_lower, whatsapp, source_tag,
+        page_path, asset_label, utm_source, utm_medium, utm_campaign,
+        downloads_count, status, notes, metadata_json,
+        first_seen_at, last_seen_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'novo', NULL, ?, ?, ?, ?, ?);`,
+    ).run(
+      leadId,
+      webhook.id,
+      name,
+      email,
+      emailLower,
+      whatsapp,
+      sourceTag,
+      pagePath,
+      assetLabel,
+      utmSource,
+      utmMedium,
+      utmCampaign,
+      metadataJson,
+      nowIso,
+      nowIso,
+      nowIso,
+      nowIso,
+    );
+    savedLead = db.prepare(`SELECT * FROM leads WHERE id = ?;`).get(leadId);
+  }
+
+  db.prepare(
+    `UPDATE lead_webhooks
+     SET leads_count = leads_count + ?,
+         last_received_at = ?,
+         updated_at = ?
+     WHERE id = ?;`,
+  ).run(created ? 1 : 0, nowIso, nowIso, webhook.id);
+
+  return res.status(created ? 201 : 200).json({
+    ok: true,
+    created,
+    lead: {
+      id: savedLead.id,
+      name: savedLead.name,
+      email: savedLead.email,
+      whatsapp: savedLead.whatsapp,
+      source_tag: savedLead.source_tag,
+      downloads_count: savedLead.downloads_count,
+      status: savedLead.status,
+    },
+  });
+}
+
 export function createLeadsRouter({ db, requireAdmin }) {
   const router = express.Router();
+  const checkPublicIpRateLimit = createRateLimiter(RATE_LIMIT_MAX_PER_IP, RATE_LIMIT_WINDOW_MS);
+  const checkPublicEmailRateLimit = createRateLimiter(RATE_LIMIT_MAX_PER_EMAIL_SLUG, RATE_LIMIT_WINDOW_MS);
 
-  // Endpoint público para captura de leads via webhook CriativoOS
+  // Preflight CORS e captura pública direta para SPA estática (ex.: Hostinger preset Vite) sem expor url_token
+  router.options("/leads/public/:slug", (req, res) => {
+    const reqOrigin = extractRequestOrigin(req);
+    if (reqOrigin && !applyLeadCorsHeaders(req, res, reqOrigin)) {
+      return res.status(403).json({
+        error: "origin_not_allowed",
+        message: "Origem não autorizada para captura pública de leads.",
+      });
+    }
+    return res.status(204).end();
+  });
+
+  router.post("/leads/public/:slug", (req, res) => {
+    const reqOrigin = extractRequestOrigin(req);
+    if (!reqOrigin) {
+      return res.status(403).json({
+        error: "origin_required",
+        message: "Origem do navegador obrigatória. Para envios servidor-a-servidor, use /api/webhooks/leads/:slug com token.",
+      });
+    }
+    if (!applyLeadCorsHeaders(req, res, reqOrigin)) {
+      return res.status(403).json({
+        error: "origin_not_allowed",
+        message: "Origem não autorizada para captura pública de leads.",
+      });
+    }
+
+    const clientIp = String(req.ip || req.socket?.remoteAddress || "unknown").trim();
+    if (!checkPublicIpRateLimit(clientIp)) {
+      return res.status(429).json({
+        error: "rate_limited",
+        message: "Limite de envios atingido. Aguarde um minuto e tente novamente.",
+      });
+    }
+
+    const slug = String(req.params.slug || "").trim().toLowerCase();
+    const webhook = db.prepare(`SELECT * FROM lead_webhooks WHERE slug = ? LIMIT 1;`).get(slug);
+    if (!webhook) {
+      return res.status(404).json({ error: "webhook_not_found", message: "Webhook de captura não encontrado." });
+    }
+    if (!webhook.is_active) {
+      return res.status(403).json({ error: "webhook_inactive", message: "Este webhook está desativado no painel." });
+    }
+
+    return ingestLeadForWebhook({
+      db,
+      webhook,
+      req,
+      res,
+      checkEmailRateLimit: checkPublicEmailRateLimit,
+    });
+  });
+
+  // Preflight CORS opcional no webhook autenticado (permite origens oficiais se configurado explicitamente)
+  router.options("/webhooks/leads/:slug", (req, res) => {
+    const reqOrigin = extractRequestOrigin(req);
+    if (reqOrigin && !applyLeadCorsHeaders(req, res, reqOrigin)) {
+      return res.status(403).json({
+        error: "origin_not_allowed",
+        message: "Origem não autorizada.",
+      });
+    }
+    return res.status(204).end();
+  });
+
+  // Endpoint autenticado para captura de leads via webhook CriativoOS (servidor-a-servidor / n8n / Express)
   router.post("/webhooks/leads/:slug", (req, res) => {
+    const reqOrigin = extractRequestOrigin(req);
+    if (reqOrigin) {
+      applyLeadCorsHeaders(req, res, reqOrigin);
+    }
+
     const slug = String(req.params.slug || "").trim().toLowerCase();
     const webhook = db.prepare(`SELECT * FROM lead_webhooks WHERE slug = ? LIMIT 1;`).get(slug);
     if (!webhook) {
@@ -180,133 +473,7 @@ export function createLeadsRouter({ db, requireAdmin }) {
       return res.status(401).json({ error: "invalid_webhook_token", message: "Token de webhook inválido." });
     }
 
-    const body = req.body && typeof req.body === "object" ? req.body : {};
-    const name = String(body.name || "").trim().slice(0, 140);
-    const email = String(body.email || "").trim().slice(0, 180);
-    const emailLower = email.toLowerCase();
-    const { text: whatsapp, digits: whatsappDigits } = normalizeWhatsapp(body.whatsapp || body.phone);
-
-    if (name.length < 2 || !EMAIL_RE.test(emailLower) || whatsappDigits.length < 8) {
-      return res.status(400).json({
-        error: "validation_error",
-        message: "Nome, e-mail e WhatsApp são obrigatórios.",
-      });
-    }
-
-    const sourceTag = normalizeSourceTag(body.source_tag || webhook.source_tag, webhook.source_tag);
-    const pagePath = body.page_path ? String(body.page_path).trim().slice(0, 200) : null;
-    const assetLabel = body.asset_label ? String(body.asset_label).trim().slice(0, 200) : null;
-    const utmSource = body.utm_source ? String(body.utm_source).trim().slice(0, 120) : null;
-    const utmMedium = body.utm_medium ? String(body.utm_medium).trim().slice(0, 120) : null;
-    const utmCampaign = body.utm_campaign ? String(body.utm_campaign).trim().slice(0, 120) : null;
-
-    let metadataObj = {};
-    if (body.metadata && typeof body.metadata === "object" && !Array.isArray(body.metadata)) {
-      metadataObj = body.metadata;
-    } else {
-      const extra = {};
-      if (body.lang) extra.lang = String(body.lang).slice(0, 16);
-      if (body.slots_loaded !== undefined) extra.slots_loaded = Number(body.slots_loaded) || 0;
-      metadataObj = extra;
-    }
-    const metadataJson = JSON.stringify(metadataObj).slice(0, 4000);
-    const nowIso = new Date().toISOString();
-
-    const existing = db
-      .prepare(`SELECT * FROM leads WHERE email_lower = ? AND source_tag = ? LIMIT 1;`)
-      .get(emailLower, sourceTag);
-
-    let savedLead;
-    let created = false;
-
-    if (existing) {
-      const prevMeta = parseMetadataJson(existing.metadata_json);
-      const mergedMeta = JSON.stringify({ ...prevMeta, ...metadataObj }).slice(0, 4000);
-      db.prepare(
-        `UPDATE leads
-         SET webhook_id = ?,
-             name = ?,
-             email = ?,
-             whatsapp = ?,
-             page_path = coalesce(?, page_path),
-             asset_label = coalesce(?, asset_label),
-             utm_source = coalesce(?, utm_source),
-             utm_medium = coalesce(?, utm_medium),
-             utm_campaign = coalesce(?, utm_campaign),
-             downloads_count = downloads_count + 1,
-             metadata_json = ?,
-             last_seen_at = ?,
-             updated_at = ?
-         WHERE id = ?;`,
-      ).run(
-        webhook.id,
-        name,
-        email,
-        whatsapp,
-        pagePath,
-        assetLabel,
-        utmSource,
-        utmMedium,
-        utmCampaign,
-        mergedMeta,
-        nowIso,
-        nowIso,
-        existing.id,
-      );
-      savedLead = db.prepare(`SELECT * FROM leads WHERE id = ?;`).get(existing.id);
-    } else {
-      created = true;
-      const leadId = `lead_${crypto.randomBytes(8).toString("hex")}`;
-      db.prepare(
-        `INSERT INTO leads (
-          id, webhook_id, name, email, email_lower, whatsapp, source_tag,
-          page_path, asset_label, utm_source, utm_medium, utm_campaign,
-          downloads_count, status, notes, metadata_json,
-          first_seen_at, last_seen_at, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'novo', NULL, ?, ?, ?, ?, ?);`,
-      ).run(
-        leadId,
-        webhook.id,
-        name,
-        email,
-        emailLower,
-        whatsapp,
-        sourceTag,
-        pagePath,
-        assetLabel,
-        utmSource,
-        utmMedium,
-        utmCampaign,
-        metadataJson,
-        nowIso,
-        nowIso,
-        nowIso,
-        nowIso,
-      );
-      savedLead = db.prepare(`SELECT * FROM leads WHERE id = ?;`).get(leadId);
-    }
-
-    db.prepare(
-      `UPDATE lead_webhooks
-       SET leads_count = leads_count + ?,
-           last_received_at = ?,
-           updated_at = ?
-       WHERE id = ?;`,
-    ).run(created ? 1 : 0, nowIso, nowIso, webhook.id);
-
-    return res.status(created ? 201 : 200).json({
-      ok: true,
-      created,
-      lead: {
-        id: savedLead.id,
-        name: savedLead.name,
-        email: savedLead.email,
-        whatsapp: savedLead.whatsapp,
-        source_tag: savedLead.source_tag,
-        downloads_count: savedLead.downloads_count,
-        status: savedLead.status,
-      },
-    });
+    return ingestLeadForWebhook({ db, webhook, req, res });
   });
 
   // ─── Rotas Admin: Webhooks de Captura de Leads ──────────────────────────────
