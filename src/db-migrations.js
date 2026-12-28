@@ -608,6 +608,23 @@ export function ensureSchemaAndMigrations(db) {
     ).run(nowSeed);
   }
 
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS remote_cloudflare_tunnels (
+      id TEXT PRIMARY KEY,
+      license_id TEXT NOT NULL UNIQUE REFERENCES licenses(id) ON DELETE CASCADE,
+      slug TEXT NOT NULL UNIQUE,
+      hostname TEXT NOT NULL UNIQUE,
+      tunnel_id TEXT NOT NULL,
+      dns_record_id TEXT,
+      local_port INTEGER NOT NULL DEFAULT 3000,
+      status TEXT NOT NULL DEFAULT 'active',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      last_synced_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_remote_cf_tunnels_license ON remote_cloudflare_tunnels(license_id);
+  `);
+
   // Define o link padrão da Comunidade de Suporte (WhatsApp) uma única vez caso esteja vazio em bancos existentes
   const supportSeeded = db
     .prepare(`SELECT setting_value FROM painel_settings WHERE setting_key = 'support_group_default_seeded' LIMIT 1;`)

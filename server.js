@@ -8,6 +8,7 @@ import { resolveR2Config } from "./src/r2-storage.js";
 import { createSalesWebhooksRouter } from "./src/webhooks-sales.js";
 import { createIntegrationsWebhooksRouter } from "./src/webhooks-integrations.js";
 import { createMetaWebhookRelayRouter } from "./src/meta-webhook-relay.js";
+import { createRemoteCloudflareTunnelsRouter } from "./src/remote-cloudflare-tunnels.js";
 import { createLeadsRouter } from "./src/leads-router.js";
 
 if (typeof process.loadEnvFile === "function") {
@@ -62,6 +63,12 @@ export function createPainelApp(options = {}) {
     requireAdmin: licenseHub.requireAdmin,
     findLicenseByKey: licenseHub.findLicenseByKey,
   });
+  const remoteTunnelsRouter = createRemoteCloudflareTunnelsRouter({
+    db: licenseHub.db,
+    requireAdmin: licenseHub.requireAdmin,
+    findLicenseByKey: licenseHub.findLicenseByKey,
+    ...(options.remoteTunnels || {}),
+  });
   const leadsRouter = createLeadsRouter({
     db: licenseHub.db,
     requireAdmin: licenseHub.requireAdmin,
@@ -69,6 +76,7 @@ export function createPainelApp(options = {}) {
 
   app.use("/api", licenseHub.router);
   app.use("/api", metaRelayRouter);
+  app.use("/api", remoteTunnelsRouter);
   app.use("/api", leadsRouter);
   app.use("/api", integrationsRouter);
   app.use("/api", salesRouter);
