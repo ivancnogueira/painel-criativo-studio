@@ -69,7 +69,7 @@ registerView("messaging", {
                   <h2>Entrega por E-mail</h2>
                   <p class="muted">Links de download sincronizam automaticamente com a última Release.</p>
                 </div>
-                <span class="pill ${emailProvider !== "none" ? "pill-active" : "pill-warn"}">${emailProvider === "none" ? "Desativado" : emailProvider.toUpperCase()}</span>
+                <span class="pill ${emailProvider !== "none" ? "pill-active" : "pill-warn"}">${emailProvider === "none" ? "Desativado" : escapeHtml(String(emailProvider).toUpperCase())}</span>
               </div>
               <form id="email-cfg-form" class="form-stack">
                 <div class="grid-2">

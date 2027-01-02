@@ -194,18 +194,61 @@ export function createLicenseMutationService({ db, plansManager, certService }) 
     productId = "",
     provider = "",
   }) {
-    let target = licenseKey ? findLicenseByKey(licenseKey) : null;
-    if (!target && transactionId) {
-      const txRow = db
+    const isAdminActor = actor === "admin" || Boolean(licenseKey);
+    const cleanTxId = String(transactionId || "").trim();
+    const cleanProvider = String(provider || "").trim();
+
+    // 1. Idempotência: se o mesmo transactionId já foi revogado antes, retorna sem revogar a licença principal
+    if (cleanTxId) {
+      const alreadyRevokedTx = db
         .prepare(
-          `SELECT l.license_key FROM license_transactions lt
+          `SELECT lt.*, l.license_key
+           FROM license_transactions lt
            JOIN licenses l ON l.id = lt.license_id
-           WHERE lt.transaction_id = ? ${provider ? "AND lt.provider = ?" : ""}
+           WHERE lt.transaction_id = ? AND lt.status = 'revoked' ${cleanProvider ? "AND lt.provider = ?" : ""}
            ORDER BY lt.created_at DESC LIMIT 1;`,
         )
-        .get(...(provider ? [String(transactionId), String(provider)] : [String(transactionId)]));
-      if (txRow?.license_key) target = findLicenseByKey(txRow.license_key);
+        .get(...(cleanProvider ? [cleanTxId, cleanProvider] : [cleanTxId]));
+      if (alreadyRevokedTx) {
+        const activeDup = db
+          .prepare(
+            `SELECT 1 FROM license_transactions
+             WHERE transaction_id = ? AND status = 'active' ${cleanProvider ? "AND provider = ?" : ""}
+             LIMIT 1;`,
+          )
+          .get(...(cleanProvider ? [cleanTxId, cleanProvider] : [cleanTxId]));
+        if (!activeDup) {
+          const currentLic = findLicenseByKey(alreadyRevokedTx.license_key);
+          return currentLic ? { ...currentLic, _revocationScope: "already_revoked", _idempotent: true } : null;
+        }
+      }
     }
+
+    let target = licenseKey ? findLicenseByKey(licenseKey) : null;
+    let matchedTx = null;
+
+    if (!target && cleanTxId) {
+      const txRow = db
+        .prepare(
+          `SELECT lt.*, l.license_key
+           FROM license_transactions lt
+           JOIN licenses l ON l.id = lt.license_id
+           WHERE lt.transaction_id = ? AND lt.status = 'active' ${cleanProvider ? "AND lt.provider = ?" : ""}
+           ORDER BY lt.created_at DESC LIMIT 1;`,
+        )
+        .get(...(cleanProvider ? [cleanTxId, cleanProvider] : [cleanTxId]));
+      if (txRow?.license_key) {
+        target = findLicenseByKey(txRow.license_key);
+        matchedTx = txRow;
+      }
+    }
+
+    // Webhooks externos com transactionId inédito jamais podem fazer fallback cego por e-mail
+    // (impede que terceiros derrubem licenças pagas gerando PIX/boleto recusado/expirado no checkout público)
+    if (!target && !isAdminActor && cleanTxId) {
+      return null;
+    }
+
     if (!target && email) {
       const row = db
         .prepare(`SELECT * FROM licenses WHERE lower(customer_email) = ? ORDER BY created_at DESC LIMIT 1;`)
@@ -216,13 +259,12 @@ export function createLicenseMutationService({ db, plansManager, certService }) 
 
     const nowIso = new Date().toISOString();
 
-    let matchedTx = null;
-    if (transactionId) {
+    if (!matchedTx && cleanTxId) {
       matchedTx = db
         .prepare(`SELECT * FROM license_transactions WHERE license_id = ? AND transaction_id = ? AND status = 'active' LIMIT 1;`)
-        .get(target.id, String(transactionId));
+        .get(target.id, cleanTxId);
     }
-    if (!matchedTx && productId) {
+    if (!matchedTx && !cleanTxId && productId) {
       matchedTx = db
         .prepare(
           `SELECT * FROM license_transactions
@@ -230,6 +272,17 @@ export function createLicenseMutationService({ db, plansManager, certService }) 
            ORDER BY created_at DESC LIMIT 1;`,
         )
         .get(target.id, String(productId));
+    }
+
+    // Se veio de webhook externo sem nenhuma transação ativa correspondente (e a licença possui histórico transacional),
+    // bloqueia revogação cega para evitar estornos forjados ou divergentes
+    if (!isAdminActor && !matchedTx) {
+      const hasAnyTxHistory = db
+        .prepare(`SELECT 1 FROM license_transactions WHERE license_id = ? LIMIT 1;`)
+        .get(target.id);
+      if (cleanTxId || hasAnyTxHistory) {
+        return null;
+      }
     }
 
     if (matchedTx && matchedTx.grant_type === "extra_servers") {

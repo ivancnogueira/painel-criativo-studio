@@ -184,10 +184,10 @@ export function createIntegrationsWebhooksRouter(hub) {
     }
 
     const parsedNextMapping = parseJsonSafe(nextMapping, {});
-    if (nextActive && !parsedNextMapping.email) {
+    if (nextActive && (!parsedNextMapping.email || !parsedNextMapping.statusField)) {
       return res.status(400).json({
-        error: "missing_email_mapping",
-        message: "Mapeie o campo de e-mail do comprador antes de ativar a integração.",
+        error: "missing_required_mapping",
+        message: "Mapeie obrigatoriamente os campos de e-mail do comprador e de status/evento antes de ativar a integração.",
       });
     }
 

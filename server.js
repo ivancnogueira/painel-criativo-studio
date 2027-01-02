@@ -34,15 +34,48 @@ const STARTED_AT = new Date().toISOString();
 export function createPainelApp(options = {}) {
   const PUBLIC_DIR = options.publicDir || path.join(__dirname, "public");
   const app = express();
-
+  app.disable("x-powered-by");
   app.set("trust proxy", 1);
+
+  app.use((req, res, next) => {
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("X-Frame-Options", "DENY");
+    res.setHeader("Referrer-Policy", "no-referrer");
+    res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+    if (req.secure || req.headers["x-forwarded-proto"] === "https") {
+      res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+    }
+    res.setHeader(
+      "Content-Security-Policy",
+      [
+        "default-src 'self'",
+        "script-src 'self' 'unsafe-inline'",
+        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+        "font-src 'self' https://fonts.gstatic.com data:",
+        "img-src 'self' data: https:",
+        "connect-src 'self'",
+        "frame-ancestors 'none'",
+        "base-uri 'self'",
+        "form-action 'self'",
+      ].join("; "),
+    );
+    next();
+  });
+
   const captureWebhookRawBody = (req, _res, buf) => {
     if (req.originalUrl?.startsWith("/api/webhooks/")) {
       req.rawBody = buf.toString("utf8");
     }
   };
-  app.use(express.json({ limit: "4mb", verify: captureWebhookRawBody }));
-  app.use(express.urlencoded({ extended: true, limit: "4mb", verify: captureWebhookRawBody }));
+  const largeReleaseJsonParser = express.json({ limit: "4mb" });
+  const defaultJsonParser = express.json({ limit: "256kb", verify: captureWebhookRawBody });
+  app.use((req, res, next) => {
+    if (req.path === "/api/admin/releases" || req.path === "/api/releases/sync-webhook") {
+      return largeReleaseJsonParser(req, res, next);
+    }
+    return defaultJsonParser(req, res, next);
+  });
+  app.use(express.urlencoded({ extended: true, limit: "256kb", verify: captureWebhookRawBody }));
 
   app.get("/api/health", (_req, res) => {
     res.json({
@@ -81,7 +114,34 @@ export function createPainelApp(options = {}) {
   app.use("/api", integrationsRouter);
   app.use("/api", salesRouter);
 
+  const deliveryRateBuckets = new Map();
+  function checkDeliveryRate(req, res) {
+    const ip = String(req.ip || req.socket?.remoteAddress || "unknown").trim();
+    const now = Date.now();
+    if (deliveryRateBuckets.size > 4096) {
+      for (const [k, v] of deliveryRateBuckets.entries()) {
+        if (now > v.resetAt) deliveryRateBuckets.delete(k);
+      }
+      if (deliveryRateBuckets.size > 4096) {
+        const oldest = deliveryRateBuckets.keys().next().value;
+        if (oldest !== undefined) deliveryRateBuckets.delete(oldest);
+      }
+    }
+    const entry = deliveryRateBuckets.get(ip);
+    if (!entry || now > entry.resetAt) {
+      deliveryRateBuckets.set(ip, { count: 1, resetAt: now + 60_000 });
+      return true;
+    }
+    if (entry.count >= 45) {
+      res.status(429).json({ error: "rate_limited", message: "Muitas requisições ao portal de entrega." });
+      return false;
+    }
+    entry.count += 1;
+    return true;
+  }
+
   app.get("/api/delivery/:token", (req, res) => {
+    if (!checkDeliveryRate(req, res)) return;
     const token = String(req.params.token || "").trim();
     if (!token) return res.status(400).json({ error: "missing_token" });
     const row = licenseHub.db.prepare(`SELECT * FROM licenses WHERE delivery_token = ? LIMIT 1;`).get(token);
@@ -131,7 +191,8 @@ export function createPainelApp(options = {}) {
     });
   });
 
-  app.get("/api/delivery/:token/download/:platform", (req, res) => {
+  app.get("/api/delivery/:token/download/:platform", async (req, res) => {
+    if (!checkDeliveryRate(req, res)) return;
     const token = String(req.params.token || "").trim();
     if (!token) return res.status(400).json({ error: "missing_token" });
     const row = licenseHub.db.prepare(`SELECT * FROM licenses WHERE delivery_token = ? LIMIT 1;`).get(token);
@@ -156,7 +217,7 @@ export function createPainelApp(options = {}) {
     if (!latest) return res.status(404).json({ error: "no_release_published" });
     const art = resolvePlatformArtifact(latest, req.params.platform);
     if (!art) return res.status(404).json({ error: "artifact_not_found" });
-    return licenseHub.releasesFeed.sendArtifactDownload(res, latest.version, art);
+    return await licenseHub.releasesFeed.sendArtifactDownload(res, latest.version, art);
   });
 
   app.use("/api", (_req, res) =>

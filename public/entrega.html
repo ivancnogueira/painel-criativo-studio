@@ -159,7 +159,17 @@
         var parts = window.location.pathname.split("/").filter(Boolean);
         var token = parts[parts.length - 1] || "";
         function esc(s) {
-          return String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+          return String(s || "")
+            .replace(/&/g, "&amp;")
+            .replace(/</g, "&lt;")
+            .replace(/>/g, "&gt;")
+            .replace(/"/g, "&quot;")
+            .replace(/'/g, "&#39;");
+        }
+        function safeHref(u) {
+          var s = String(u || "").trim();
+          if (/^(https?:\/\/|\/api\/)/i.test(s)) return esc(s);
+          return "#";
         }
         try {
           var res = await fetch("/api/delivery/" + encodeURIComponent(token));
@@ -192,9 +202,9 @@
             "</div>" +
             "<strong>1. Baixe o aplicativo oficial</strong>" +
             '<div class="dl-grid">' +
-              '<a class="dl-card" href="' + esc(d.download_links.windows) + '" target="_blank" rel="noopener">Windows<span>Instalador (.exe)</span></a>' +
-              '<a class="dl-card" href="' + esc(d.download_links.macos) + '" target="_blank" rel="noopener">macOS<span>Apple Silicon / Intel (.dmg)</span></a>' +
-              '<a class="dl-card" href="' + esc(d.download_links.linux) + '" target="_blank" rel="noopener">Linux<span>AppImage (.AppImage)</span></a>' +
+              '<a class="dl-card" href="' + safeHref(d.download_links && d.download_links.windows) + '" target="_blank" rel="noopener noreferrer">Windows<span>Instalador (.exe)</span></a>' +
+              '<a class="dl-card" href="' + safeHref(d.download_links && d.download_links.macos) + '" target="_blank" rel="noopener noreferrer">macOS<span>Apple Silicon / Intel (.dmg)</span></a>' +
+              '<a class="dl-card" href="' + safeHref(d.download_links && d.download_links.linux) + '" target="_blank" rel="noopener noreferrer">Linux<span>AppImage (.AppImage)</span></a>' +
             "</div>" +
             "<strong>2. Ative em 30 segundos</strong>" +
             '<ol class="steps">' +
@@ -208,7 +218,7 @@
                     "<strong>Passo Preparatório · Ficha Estratégica do Negócio</strong>" +
                     "<span>Preencha antes do workshop para gerar o Dossiê PDF da sua marca.</span>" +
                   "</div>" +
-                  '<a class="btn-support" style="background:#b9fc01;color:#050608;" href="' + esc(d.workshop_ficha_url) + '" target="_blank" rel="noopener noreferrer">' +
+                  '<a class="btn-support" style="background:#b9fc01;color:#050608;" href="' + safeHref(d.workshop_ficha_url) + '" target="_blank" rel="noopener noreferrer">' +
                     "Preencher Ficha (PDF) →" +
                   "</a>" +
                 "</div>"
@@ -219,7 +229,7 @@
                     "<strong>" + (d.is_workshop_trial ? "Grupo VIP Fechado dos Alunos" : "Grupo Oficial de Suporte") + "</strong>" +
                     "<span>" + (d.is_workshop_trial ? "Entre agora para receber o link da sala ao vivo no sábado e o Guia do Aluno." : "Tire dúvidas, receba novidades e fale com a comunidade de alunos.") + "</span>" +
                   "</div>" +
-                  '<a class="btn-support" href="' + esc(d.support_group_url) + '" target="_blank" rel="noopener noreferrer">' +
+                  '<a class="btn-support" href="' + safeHref(d.support_group_url) + '" target="_blank" rel="noopener noreferrer">' +
                     esc(d.support_group_label || "Entrar no Grupo de Suporte") + " →" +
                   "</a>" +
                 "</div>"

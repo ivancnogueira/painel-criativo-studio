@@ -482,10 +482,13 @@ describe("Fase 57 — Catálogo Dinâmico, Migração/Aliases, Add-on de Servido
     assert.notEqual(relRes.status, 401);
     assert.notEqual(relRes.status, 403);
 
-    // 4) Meta Relay register usando chave ANTIGA
+    // 4) Meta Relay register usando chave ANTIGA + machine_id vinculado (ECO-C03)
     const relayRes = await fetch(`${baseUrl}/api/relay/meta/register`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        "X-Criativo-Machine-Id": "mach-mig-1",
+      },
       body: JSON.stringify({ license_key: oldKey }),
     });
     assert.equal(relayRes.status, 200);

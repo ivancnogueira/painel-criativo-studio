@@ -17,7 +17,7 @@ export const PLATFORMS = [
     tokenLabel: "Webhook Token da Greenn",
     tokenPlaceholder: "Cole o token configurado na Greenn",
     approveValues: ["paid", "approved", "complete", "completed", "trialing", "active"],
-    revokeValues: ["refunded", "chargedback", "chargeback", "canceled", "cancelled", "refused", "unpaid", "expired"],
+    revokeValues: ["refunded", "chargedback", "chargeback", "canceled", "cancelled", "subscription_canceled"],
     renewValues: ["subscription_renewed", "renewed", "contract_renewed"],
     hints: {
       email: ["client.email", "buyer.email", "customer.email", "email"],
@@ -824,7 +824,7 @@ export function extractWithMapping(payload, rawMapping, platform) {
   const eventName = rawStatus === null || rawStatus === undefined ? "webhook_event" : String(rawStatus).trim();
   const normStatus = eventName.toLowerCase();
 
-  let eventAction = "approve";
+  let eventAction = "ignore";
   if (mapping.statusField) {
     if (mapping.renewValues.includes(normStatus)) eventAction = "renew";
     else if (mapping.approveValues.includes(normStatus)) eventAction = "approve";

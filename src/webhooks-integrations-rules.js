@@ -90,6 +90,10 @@ export function verifyStripeHmac(rawBody, headerValue, secret) {
     if (k === "v1" && v) v1Sigs.push(v);
   }
   if (!timestamp || v1Sigs.length === 0) return false;
+  const tsNum = Number.parseInt(timestamp, 10);
+  if (!Number.isFinite(tsNum) || Math.abs(Math.floor(Date.now() / 1000) - tsNum) > 300) {
+    return false;
+  }
   const expected = crypto.createHmac("sha256", secret).update(`${timestamp}.${rawBody}`).digest("hex").toLowerCase();
   return v1Sigs.some((sig) => timingSafeEqualString(sig.toLowerCase(), expected));
 }

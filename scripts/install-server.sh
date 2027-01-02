@@ -84,23 +84,43 @@ if [[ -f "./produto.json" && -d "./apps/daemon" ]]; then
   cp -a ./. "$APP_DIR"/
 else
   TMP_TAR="$(mktemp /tmp/criativo-vps-XXXXXX.tar.gz)"
+  TMP_HDR="$(mktemp /tmp/criativo-vps-hdr-XXXXXX.txt)"
   TMP_EXTRACT="$(mktemp -d /tmp/criativo-extract-XXXXXX)"
   LICENSE_KEY="${CRIATIVO_LICENSE_KEY:-}"
   DOWNLOADED="false"
+  EXPECTED_SHA256=""
   if [[ "$HUB_URL" != *"[SEU_DOMINIO_HUB]"* ]]; then
-    CURL_ARGS=(-fsSL)
+    CURL_ARGS=(-fsSL -D "$TMP_HDR")
     if [[ -n "$LICENSE_KEY" ]]; then
       CURL_ARGS+=(-H "x-criativo-license-key: ${LICENSE_KEY}")
     fi
     if curl "${CURL_ARGS[@]}" "${HUB_URL%/}/api/releases/download/latest/vps-tarball" -o "$TMP_TAR" 2>/dev/null; then
       DOWNLOADED="true"
+      EXPECTED_SHA256="$(grep -i '^x-criativo-sha256:' "$TMP_HDR" | tail -n 1 | cut -d: -f2- | tr -d '\r\n ' | tr '[:upper:]' '[:lower:]' || true)"
+    fi
+    if [[ "$DOWNLOADED" == "true" && -z "$EXPECTED_SHA256" && -n "$LICENSE_KEY" ]]; then
+      MANIFEST_JSON="$(curl -fsSL -H "x-criativo-license-key: ${LICENSE_KEY}" "${HUB_URL%/}/api/releases/latest" 2>/dev/null || true)"
+      if [[ -n "$MANIFEST_JSON" ]]; then
+        EXPECTED_SHA256="$(node -e 'try{const m=JSON.parse(process.argv[1]);const a=(m.artifacts||[]).find(x=>x.platform==="vps-tarball");if(a&&/^[a-f0-9]{64}$/i.test(String(a.sha256||"")))process.stdout.write(String(a.sha256).toLowerCase());}catch{}' "$MANIFEST_JSON" || true)"
+      fi
     fi
   fi
+  rm -f "$TMP_HDR"
   if [[ "$DOWNLOADED" != "true" ]]; then
     echo "Erro: não foi possível baixar o pacote VPS oficial a partir do Painel (${HUB_URL})." >&2
     echo "Verifique CRIATIVO_HUB_URL e CRIATIVO_LICENSE_KEY ou execute o instalador dentro da pasta extraída do pacote." >&2
     rm -rf "$TMP_TAR" "$TMP_EXTRACT"
     exit 1
+  fi
+  if [[ -n "$EXPECTED_SHA256" ]]; then
+    if ! echo "${EXPECTED_SHA256}  ${TMP_TAR}" | sha256sum -c - >/dev/null 2>&1; then
+      echo "Erro crítico de segurança: falha na verificação SHA-256 do pacote VPS baixado. Instalação abortada." >&2
+      rm -rf "$TMP_TAR" "$TMP_EXTRACT"
+      exit 1
+    fi
+    echo "    -> Integridade SHA-256 do pacote VPS verificada com sucesso."
+  else
+    echo "Aviso: SHA-256 não informado no cabeçalho/manifesto; verifique a origem HTTPS (${HUB_URL})." >&2
   fi
   tar -xzf "$TMP_TAR" -C "$TMP_EXTRACT"
   if [[ -f "$TMP_EXTRACT/package.json" ]]; then
@@ -139,18 +159,21 @@ fi
 MASTER_KEY="$(openssl rand -hex 32)"
 ACCESS_TOKEN="$(openssl rand -hex 32)"
 if [[ -f "$ENV_FILE" ]]; then
-  # Preserva cofre existente se reinstalação, mas atualiza PORT e Hub URL
+  # Preserva cofre existente se reinstalação e atualiza PORT / HUB URL sem injeção sed
   grep -q "^CRIATIVO_SERVER_ACCESS_TOKEN=" "$ENV_FILE" && ACCESS_TOKEN="$(grep '^CRIATIVO_SERVER_ACCESS_TOKEN=' "$ENV_FILE" | cut -d= -f2-)" || echo "CRIATIVO_SERVER_ACCESS_TOKEN=$ACCESS_TOKEN" >> "$ENV_FILE"
-  if grep -q "^PORT=" "$ENV_FILE"; then
-    sed -i "s/^PORT=.*/PORT=$SERVER_PORT/" "$ENV_FILE"
-  else
-    echo "PORT=$SERVER_PORT" >> "$ENV_FILE"
-  fi
-  if grep -q "^CRIATIVO_LICENSE_HUB_URL=" "$ENV_FILE"; then
-    sed -i "s|^CRIATIVO_LICENSE_HUB_URL=.*|CRIATIVO_LICENSE_HUB_URL=$HUB_URL|" "$ENV_FILE"
-  else
-    echo "CRIATIVO_LICENSE_HUB_URL=$HUB_URL" >> "$ENV_FILE"
-  fi
+  node -e '
+    const fs = require("node:fs");
+    const [file, port, hubUrl] = process.argv.slice(1);
+    const lines = fs.readFileSync(file, "utf8").split(/\r?\n/);
+    const setVar = (k, v) => {
+      const idx = lines.findIndex((l) => l.startsWith(`${k}=`));
+      const clean = `${k}=${String(v).replace(/[\r\n]/g, "")}`;
+      if (idx >= 0) lines[idx] = clean; else lines.push(clean);
+    };
+    setVar("PORT", port);
+    setVar("CRIATIVO_LICENSE_HUB_URL", hubUrl);
+    fs.writeFileSync(file, lines.filter((l, i, arr) => i < arr.length - 1 || l !== "").join("\n") + "\n", { mode: 0o600 });
+  ' "$ENV_FILE" "$SERVER_PORT" "$HUB_URL"
   chmod 600 "$ENV_FILE"
   chown "$APP_USER:$APP_USER" "$ENV_FILE"
 else
@@ -219,11 +242,27 @@ if [[ -n "$CLAIM_SECRET" ]]; then
   HOST_URL="http://${PUBLIC_IP}:${SERVER_PORT}"
   if [[ -n "$CUSTOM_DOMAIN" ]]; then
     HOST_URL="https://${CUSTOM_DOMAIN}"
+  else
+    echo "⚠️  Recomendação de segurança: configure --domain com proxy reverso HTTPS (Nginx/Caddy) ou Cloudflare Tunnel para cifrar o tráfego TLS da VPS." >&2
   fi
   VPS_MACHINE_ID="$(cat /etc/machine-id 2>/dev/null || hostname)"
 
-  REDEEM_JSON="$(printf '{"claim_secret":"%s","claim_token":"%s","server_name":"%s","host_url":"%s","base_url":"%s","public_ip":"%s","remote_ip":"%s","server_port":%s,"server_api_token":"%s","access_token":"%s","vps_machine_id":"%s"}' \
-    "$CLAIM_SECRET" "$CLAIM_SECRET" "$SERVER_NAME" "$HOST_URL" "$HOST_URL" "$PUBLIC_IP" "$PUBLIC_IP" "$SERVER_PORT" "$ACCESS_TOKEN" "$ACCESS_TOKEN" "$VPS_MACHINE_ID")"
+  REDEEM_JSON="$(node -e '
+    const [claim, name, hostUrl, pubIp, port, token, machineId] = process.argv.slice(1);
+    process.stdout.write(JSON.stringify({
+      claim_secret: claim,
+      claim_token: claim,
+      server_name: name,
+      host_url: hostUrl,
+      base_url: hostUrl,
+      public_ip: pubIp,
+      remote_ip: pubIp,
+      server_port: Number(port) || 3777,
+      server_api_token: token,
+      access_token: token,
+      vps_machine_id: machineId,
+    }));
+  ' "$CLAIM_SECRET" "$SERVER_NAME" "$HOST_URL" "$PUBLIC_IP" "$SERVER_PORT" "$ACCESS_TOKEN" "$VPS_MACHINE_ID")"
 
   if curl -fsS -X POST "${HUB_URL%/}/api/server-claims/redeem" \
     -H "Content-Type: application/json" \

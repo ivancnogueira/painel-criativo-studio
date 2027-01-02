@@ -310,7 +310,7 @@ describe("Fase 39 — Migração SQLite, 7 Gateways, Analytics, CSV, Inspetor/Re
       body: JSON.stringify({
         event: "PURCHASE_REFUNDED",
         data: {
-          purchase: { transaction: "AN-2-REF", price: { value: 197.0 } },
+          purchase: { transaction: "AN-2", price: { value: 197.0 } },
           buyer: { email: "teste@exemplo.invalid" },
         },
       }),

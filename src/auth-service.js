@@ -4,6 +4,8 @@ const SESSION_COOKIE_NAME = "criativo_painel_session";
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_LOGIN_ATTEMPTS = 8;
 const LOCK_WINDOW_MS = 10 * 60 * 1000;
+const MAX_ATTEMPT_BUCKETS = 4096;
+const MAX_REVOKED_TOKENS = 4096;
 
 function timingSafeEqualStr(a, b) {
   if (typeof a !== "string" || typeof b !== "string") return false;
@@ -47,12 +49,49 @@ export function parseCookies(cookieHeader) {
 }
 
 export function createAuthService({ db, adminToken = "", sessionSecret = "", adminEmail = "", adminPassword = "" }) {
-  const secret =
-    sessionSecret ||
-    process.env.SESSION_SECRET ||
-    crypto.createHash("sha256").update(adminToken || `fallback-${process.cwd()}`).digest("hex");
+  const rawEnvSecret = String(sessionSecret || process.env.SESSION_SECRET || "").trim();
+  const isProd = process.env.NODE_ENV === "production";
+  if (isProd && rawEnvSecret.length < 32) {
+    throw new Error("[FATAL] SESSION_SECRET com no mínimo 32 caracteres é obrigatório em produção (ECO-A01).");
+  }
+  const secret = rawEnvSecret.length >= 32 ? rawEnvSecret : crypto.randomBytes(32).toString("hex");
 
   const loginAttempts = new Map();
+  const revokedSessionTokens = new Map();
+
+  function hashTokenRef(token) {
+    return crypto.createHash("sha256").update(String(token || ""), "utf8").digest("hex");
+  }
+
+  function pruneRevokedTokens(now) {
+    if (revokedSessionTokens.size <= MAX_REVOKED_TOKENS) return;
+    for (const [k, exp] of revokedSessionTokens.entries()) {
+      if (now > exp) revokedSessionTokens.delete(k);
+    }
+    while (revokedSessionTokens.size > MAX_REVOKED_TOKENS) {
+      const oldest = revokedSessionTokens.keys().next().value;
+      if (oldest === undefined) break;
+      revokedSessionTokens.delete(oldest);
+    }
+  }
+
+  function checkAndGetAttemptBucket(key, now) {
+    if (loginAttempts.size >= MAX_ATTEMPT_BUCKETS) {
+      for (const [k, v] of loginAttempts.entries()) {
+        if (now > v.resetAt) loginAttempts.delete(k);
+      }
+      if (loginAttempts.size >= MAX_ATTEMPT_BUCKETS) {
+        const oldestKey = loginAttempts.keys().next().value;
+        if (oldestKey !== undefined) loginAttempts.delete(oldestKey);
+      }
+    }
+    const entry = loginAttempts.get(key) || { count: 0, resetAt: now + LOCK_WINDOW_MS };
+    if (now > entry.resetAt) {
+      entry.count = 0;
+      entry.resetAt = now + LOCK_WINDOW_MS;
+    }
+    return entry;
+  }
 
   // Garante que existe ao menos 1 usuário admin no SQLite (sem sobrescrever senha já alterada na UI)
   function ensureInitialAdmin() {
@@ -81,11 +120,13 @@ export function createAuthService({ db, adminToken = "", sessionSecret = "", adm
   ensureInitialAdmin();
 
   function signSessionToken(user) {
+    const now = Date.now();
     const payload = {
       uid: user.id,
       email: user.email,
       name: user.name,
-      exp: Date.now() + SESSION_TTL_MS,
+      iat: now,
+      exp: now + SESSION_TTL_MS,
     };
     const encoded = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
     const sig = crypto.createHmac("sha256", secret).update(encoded).digest("base64url");
@@ -94,6 +135,10 @@ export function createAuthService({ db, adminToken = "", sessionSecret = "", adm
 
   function verifySessionToken(token) {
     if (!token || typeof token !== "string") return null;
+    const tokRef = hashTokenRef(token);
+    const revokedExp = revokedSessionTokens.get(tokRef);
+    if (revokedExp && Date.now() <= revokedExp) return null;
+
     const parts = token.split(".");
     if (parts.length !== 2) return null;
     const [encoded, sig] = parts;
@@ -101,27 +146,48 @@ export function createAuthService({ db, adminToken = "", sessionSecret = "", adm
     if (!timingSafeEqualStr(sig, expected)) return null;
     try {
       const payload = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8"));
-      if (!payload || typeof payload.exp !== "number" || Date.now() > payload.exp) {
+      if (!payload || !payload.uid || typeof payload.exp !== "number" || Date.now() > payload.exp) {
         return null;
       }
-      return payload;
+      const dbUser = db
+        .prepare(`SELECT id, email, name, updated_at FROM admin_users WHERE id = ? LIMIT 1;`)
+        .get(payload.uid);
+      if (!dbUser) return null;
+      const updatedMs = Date.parse(dbUser.updated_at);
+      if (Number.isFinite(updatedMs) && typeof payload.iat === "number" && payload.iat + 1000 < updatedMs) {
+        return null;
+      }
+      return { uid: dbUser.id, email: dbUser.email, name: dbUser.name, iat: payload.iat, exp: payload.exp };
     } catch {
       return null;
     }
   }
 
-  function authenticateCredentials(email, password, clientIp = "unknown") {
-    const key = String(clientIp || "unknown");
-    const attempt = loginAttempts.get(key) || { count: 0, resetAt: Date.now() + LOCK_WINDOW_MS };
-    if (Date.now() > attempt.resetAt) {
-      attempt.count = 0;
-      attempt.resetAt = Date.now() + LOCK_WINDOW_MS;
+  function revokeSessionFromRequest(req) {
+    const cookies = parseCookies(req?.headers?.cookie);
+    const cookieTok = cookies[SESSION_COOKIE_NAME];
+    const authHeader = String(req?.headers?.authorization || "");
+    const bearerTok = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+    const now = Date.now();
+    for (const tok of [cookieTok, bearerTok]) {
+      if (!tok) continue;
+      revokedSessionTokens.set(hashTokenRef(tok), now + SESSION_TTL_MS);
     }
-    if (attempt.count >= MAX_LOGIN_ATTEMPTS) {
+    pruneRevokedTokens(now);
+  }
+
+  function authenticateCredentials(email, password, clientIp = "unknown") {
+    const now = Date.now();
+    const ipKey = `ip:${String(clientIp || "unknown").slice(0, 128)}`;
+    const cleanEmail = String(email || "").trim().toLowerCase();
+    const acctKey = cleanEmail ? `acct:${cleanEmail.slice(0, 160)}` : null;
+
+    const ipAttempt = checkAndGetAttemptBucket(ipKey, now);
+    const acctAttempt = acctKey ? checkAndGetAttemptBucket(acctKey, now) : null;
+    if (ipAttempt.count >= MAX_LOGIN_ATTEMPTS || (acctAttempt && acctAttempt.count >= MAX_LOGIN_ATTEMPTS)) {
       return { ok: false, status: 429, error: "too_many_attempts", message: "Muitas tentativas de login. Aguarde alguns minutos." };
     }
 
-    const cleanEmail = String(email || "").trim().toLowerCase();
     const user = db
       .prepare(`SELECT id, email, name, password_hash FROM admin_users WHERE lower(email) = ?;`)
       .get(cleanEmail);
@@ -135,21 +201,26 @@ export function createAuthService({ db, adminToken = "", sessionSecret = "", adm
     } else if (!user && envEmail && envPass && cleanEmail === envEmail && timingSafeEqualStr(String(password || ""), envPass)) {
       // Fallback caso o usuário admin tenha sido adicionado ao .env após o primeiro boot
       const id = crypto.randomUUID();
-      const now = new Date().toISOString();
+      const nowIso = new Date().toISOString();
       db.prepare(
         `INSERT INTO admin_users (id, email, name, password_hash, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?);`,
-      ).run(id, envEmail, "Administrador", hashPassword(envPass), now, now);
+      ).run(id, envEmail, "Administrador", hashPassword(envPass), nowIso, nowIso);
       validUser = { id, email: envEmail, name: "Administrador" };
     }
 
     if (!validUser) {
-      attempt.count += 1;
-      loginAttempts.set(key, attempt);
+      ipAttempt.count += 1;
+      loginAttempts.set(ipKey, ipAttempt);
+      if (acctKey && acctAttempt) {
+        acctAttempt.count += 1;
+        loginAttempts.set(acctKey, acctAttempt);
+      }
       return { ok: false, status: 401, error: "invalid_credentials", message: "E-mail ou senha inválidos." };
     }
 
-    loginAttempts.delete(key);
+    loginAttempts.delete(ipKey);
+    if (acctKey) loginAttempts.delete(acctKey);
     const token = signSessionToken(validUser);
     return {
       ok: true,
@@ -163,25 +234,52 @@ export function createAuthService({ db, adminToken = "", sessionSecret = "", adm
     if (authHeader.startsWith("Bearer ")) {
       const bearer = authHeader.slice(7).trim();
       if (adminToken && timingSafeEqualStr(bearer, adminToken)) {
-        return { kind: "bearer_token", email: "api@criativoaistudio.com.br", name: "API Admin" };
+        return { kind: "bearer_token", viaCookie: false, email: "api@criativoaistudio.com.br", name: "API Admin" };
       }
       const fromJwt = verifySessionToken(bearer);
-      if (fromJwt) return { kind: "session", ...fromJwt };
+      if (fromJwt) return { kind: "session", viaCookie: false, ...fromJwt };
     }
 
     const cookies = parseCookies(req.headers.cookie);
     const cookieTok = cookies[SESSION_COOKIE_NAME];
     if (cookieTok) {
       const decoded = verifySessionToken(cookieTok);
-      if (decoded) return { kind: "session", ...decoded };
+      if (decoded) return { kind: "session", viaCookie: true, ...decoded };
     }
     return null;
+  }
+
+  function isSameOriginHeader(rawOrigin, req) {
+    const hostHeader = String(req.headers["x-forwarded-host"] || req.headers.host || "").split(",")[0].trim().toLowerCase();
+    if (!hostHeader) return false;
+    try {
+      const parsed = new URL(rawOrigin);
+      return parsed.host.toLowerCase() === hostHeader;
+    } catch {
+      return false;
+    }
   }
 
   function requireAdmin(req, res, next) {
     const session = getSessionFromRequest(req);
     if (!session) {
       return res.status(401).json({ error: "unauthorized", message: "Sessão expirada ou não autenticada." });
+    }
+    const method = String(req.method || "GET").toUpperCase();
+    const isMutating = method !== "GET" && method !== "HEAD" && method !== "OPTIONS";
+    if (isMutating && session.viaCookie) {
+      const origin = String(req.headers.origin || "").trim();
+      const secFetchSite = String(req.headers["sec-fetch-site"] || "").trim().toLowerCase();
+      const xrw = String(req.headers["x-requested-with"] || "").trim();
+      if (origin && !isSameOriginHeader(origin, req)) {
+        return res.status(403).json({ error: "csrf_origin_mismatch", message: "Origem inválida para requisição administrativa." });
+      }
+      if (secFetchSite === "cross-site") {
+        return res.status(403).json({ error: "csrf_cross_site_blocked", message: "Requisição cross-site bloqueada." });
+      }
+      if ((origin || secFetchSite) && xrw !== "CriativoPainel") {
+        return res.status(403).json({ error: "csrf_header_required", message: "Cabeçalho anti-CSRF ausente." });
+      }
     }
     req.adminSession = session;
     return next();
@@ -233,6 +331,7 @@ export function createAuthService({ db, adminToken = "", sessionSecret = "", adm
     requireAdmin,
     setSessionCookie,
     clearSessionCookie,
+    revokeSessionFromRequest,
     updatePassword,
   };
 }

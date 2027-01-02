@@ -35,23 +35,33 @@ export class PainelVaultStore {
     return crypto.createHash("sha256").update(generated, "utf8").digest();
   }
 
-  encrypt(plainText) {
+  encrypt(plainText, aadContext = "") {
     const iv = crypto.randomBytes(12);
     const cipher = crypto.createCipheriv("aes-256-gcm", this.#masterKey, iv);
+    if (aadContext) {
+      cipher.setAAD(Buffer.from(String(aadContext), "utf8"));
+    }
     const enc = Buffer.concat([cipher.update(String(plainText), "utf8"), cipher.final()]);
     const tag = cipher.getAuthTag();
-    return `${iv.toString("base64url")}.${tag.toString("base64url")}.${enc.toString("base64url")}`;
+    const prefix = aadContext ? "v2." : "";
+    return `${prefix}${iv.toString("base64url")}.${tag.toString("base64url")}.${enc.toString("base64url")}`;
   }
 
-  decrypt(payload) {
+  decrypt(payload, aadContext = "") {
     if (!payload || typeof payload !== "string") return "";
     const parts = payload.split(".");
-    if (parts.length !== 3) return "";
+    const isV2 = parts.length === 4 && parts[0] === "v2";
+    if (!isV2 && parts.length !== 3) return "";
     try {
-      const iv = Buffer.from(parts[0], "base64url");
-      const tag = Buffer.from(parts[1], "base64url");
-      const data = Buffer.from(parts[2], "base64url");
+      const [ivStr, tagStr, dataStr] = isV2 ? parts.slice(1) : parts;
+      const iv = Buffer.from(ivStr, "base64url");
+      const tag = Buffer.from(tagStr, "base64url");
+      const data = Buffer.from(dataStr, "base64url");
       const decipher = crypto.createDecipheriv("aes-256-gcm", this.#masterKey, iv);
+      if (isV2) {
+        if (!aadContext) return "";
+        decipher.setAAD(Buffer.from(String(aadContext), "utf8"));
+      }
       decipher.setAuthTag(tag);
       return Buffer.concat([decipher.update(data), decipher.final()]).toString("utf8");
     } catch {
@@ -61,7 +71,7 @@ export class PainelVaultStore {
 
   setSetting(key, value, { isSecret = false } = {}) {
     const nowIso = new Date().toISOString();
-    const stored = isSecret ? (value ? this.encrypt(value) : "") : JSON.stringify(value ?? null);
+    const stored = isSecret ? (value ? this.encrypt(value, key) : "") : JSON.stringify(value ?? null);
     this.#db
       .prepare(
         `INSERT INTO painel_settings (setting_key, setting_value, is_secret, updated_at)
@@ -80,7 +90,7 @@ export class PainelVaultStore {
       .get(key);
     if (!row) return fallback;
     if (row.is_secret === 1) {
-      return row.setting_value ? this.decrypt(row.setting_value) : fallback;
+      return row.setting_value ? this.decrypt(row.setting_value, key) : fallback;
     }
     try {
       return JSON.parse(row.setting_value);

@@ -1,6 +1,13 @@
 node_modules/
 .env
 .env.local
+.env.*
+!.env.example
+*.pem
+*.key
+*.zip
+*.tar.gz
+*.tgz
 dados/
 *.db
 *.db-wal

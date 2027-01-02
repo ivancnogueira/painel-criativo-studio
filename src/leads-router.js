@@ -31,7 +31,7 @@ function isAllowedLeadOrigin(rawOrigin) {
   if (!origin) return false;
   if (getAllowedLeadOrigins().has(origin)) return true;
   if (OFFICIAL_SUBDOMAIN_ORIGIN_RE.test(origin)) return true;
-  if (LOCALHOST_ORIGIN_RE.test(origin)) return true;
+  if (process.env.NODE_ENV !== "production" && LOCALHOST_ORIGIN_RE.test(origin)) return true;
   return false;
 }
 
@@ -62,9 +62,13 @@ function createRateLimiter(maxHits, windowMs) {
   const buckets = new Map();
   return function check(key) {
     const now = Date.now();
-    if (buckets.size > RATE_LIMIT_MAX_KEYS) {
+    if (buckets.size >= RATE_LIMIT_MAX_KEYS) {
       for (const [entryKey, entry] of buckets.entries()) {
         if (now > entry.resetAt) buckets.delete(entryKey);
+      }
+      if (buckets.size >= RATE_LIMIT_MAX_KEYS) {
+        const oldestKey = buckets.keys().next().value;
+        if (oldestKey !== undefined) buckets.delete(oldestKey);
       }
     }
     const existing = buckets.get(key);
@@ -224,7 +228,10 @@ function loadCustomerLookup(db) {
 }
 
 function csvEscape(value) {
-  const str = String(value ?? "").replace(/\r?\n/g, " ");
+  let str = String(value ?? "").replace(/\r?\n/g, " ");
+  if (/^[=+\-@\t\r]/.test(str)) {
+    str = `'${str}`;
+  }
   if (/[",;\n]/.test(str)) {
     return `"${str.replace(/"/g, '""')}"`;
   }
@@ -294,7 +301,11 @@ function ingestLeadForWebhook({ db, webhook, req, res, checkEmailRateLimit = nul
 
   if (existing) {
     const prevMeta = parseMetadataJson(existing.metadata_json);
-    const mergedMeta = JSON.stringify({ ...prevMeta, ...metadataObj }).slice(0, 4000);
+    const keepQualifiedContact = existing.status && existing.status !== "novo";
+    const nextName = keepQualifiedContact ? existing.name : name;
+    const nextWhatsapp = keepQualifiedContact ? existing.whatsapp : whatsapp;
+    const extraResubmission = keepQualifiedContact ? { latest_public_resubmission: { name, whatsapp, at: nowIso } } : {};
+    const mergedMeta = JSON.stringify({ ...prevMeta, ...metadataObj, ...extraResubmission }).slice(0, 4000);
     db.prepare(
       `UPDATE leads
        SET webhook_id = ?,
@@ -313,9 +324,9 @@ function ingestLeadForWebhook({ db, webhook, req, res, checkEmailRateLimit = nul
        WHERE id = ?;`,
     ).run(
       webhook.id,
-      name,
+      nextName,
       email,
-      whatsapp,
+      nextWhatsapp,
       pagePath,
       assetLabel,
       utmSource,

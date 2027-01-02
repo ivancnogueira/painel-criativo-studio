@@ -109,16 +109,44 @@ export function createLicenseHub(options = {}) {
 
   const router = express.Router();
 
+  const publicLicenseBuckets = new Map();
+  function checkPublicLicenseRate(req, res, bucketPrefix, maxHits = 30, windowMs = 60_000) {
+    const ip = String(req.ip || req.socket?.remoteAddress || "unknown").trim();
+    const key = `${bucketPrefix}:${ip}`;
+    const now = Date.now();
+    if (publicLicenseBuckets.size > 4096) {
+      for (const [k, v] of publicLicenseBuckets.entries()) {
+        if (now > v.resetAt) publicLicenseBuckets.delete(k);
+      }
+      if (publicLicenseBuckets.size > 4096) {
+        const oldest = publicLicenseBuckets.keys().next().value;
+        if (oldest !== undefined) publicLicenseBuckets.delete(oldest);
+      }
+    }
+    const entry = publicLicenseBuckets.get(key);
+    if (!entry || now > entry.resetAt) {
+      publicLicenseBuckets.set(key, { count: 1, resetAt: now + windowMs });
+      return true;
+    }
+    if (entry.count >= maxHits) {
+      res.status(429).json({ error: "rate_limited", message: "Muitas requisições. Aguarde um instante e tente novamente." });
+      return false;
+    }
+    entry.count += 1;
+    return true;
+  }
+
   router.post("/auth/login", (req, res) => {
     const { email, password } = req.body || {};
-    const clientIp = req.headers["x-forwarded-for"] || req.socket?.remoteAddress || "unknown";
+    const clientIp = String(req.ip || req.socket?.remoteAddress || "unknown").trim();
     const result = auth.authenticateCredentials(email, password, clientIp);
     if (!result.ok) return res.status(result.status).json({ error: result.error, message: result.message });
     auth.setSessionCookie(res, result.token, req);
     return res.json({ ok: true, user: result.user });
   });
 
-  router.post("/auth/logout", (_req, res) => {
+  router.post("/auth/logout", (req, res) => {
+    auth.revokeSessionFromRequest(req);
     auth.clearSessionCookie(res);
     return res.json({ ok: true });
   });
@@ -141,6 +169,7 @@ export function createLicenseHub(options = {}) {
   });
 
   router.post("/licenses/activate", (req, res) => {
+    if (!checkPublicLicenseRate(req, res, "activate", 30, 60_000)) return;
     const { license_key, email, machine_id, hostname = "computador", os_platform = "unknown", app_version = "1.0.0" } =
       req.body || {};
     if (!license_key || !email || !machine_id) {
@@ -168,7 +197,7 @@ export function createLicenseHub(options = {}) {
           error: "machine_limit",
           message: `Limite de ${maxMachines} computador(es) atingido para o plano ${row.plan_label || row.plan_tier}. Desvincule um dispositivo antigo para ativar este.`,
           max_machines: maxMachines,
-          active_machines: activeDevices,
+          active_machines: certService.listActiveDevicesForClient(row.id, String(machine_id)),
         });
       }
       if (existingMachine) {
@@ -197,11 +226,12 @@ export function createLicenseHub(options = {}) {
       current_license_key: row.license_key,
       ...(migratedFromKey ? { migrated_from_key: migratedFromKey } : {}),
       certificate: certService.signCertificate(row, String(machine_id), { migratedFromKey }),
-      devices: certService.listActiveDevices(row.id, String(machine_id)),
+      devices: certService.listActiveDevicesForClient(row.id, String(machine_id)),
     });
   });
 
   router.post("/licenses/heartbeat", (req, res) => {
+    if (!checkPublicLicenseRate(req, res, "heartbeat", 60, 60_000)) return;
     const { license_key, machine_id, app_version } = req.body || {};
     if (!license_key || !machine_id) return res.status(400).json({ error: "missing_fields" });
     const row = certService.findLicenseByKey(license_key);
@@ -229,13 +259,15 @@ export function createLicenseHub(options = {}) {
       current_license_key: row.license_key,
       ...(migratedFromKey ? { migrated_from_key: migratedFromKey } : {}),
       certificate: certService.signCertificate(row, String(machine_id), { migratedFromKey }),
-      devices: certService.listActiveDevices(row.id, String(machine_id)),
+      devices: certService.listActiveDevicesForClient(row.id, String(machine_id)),
     });
   });
 
   router.post("/licenses/deactivate", (req, res) => {
-    const { license_key, email, target_machine_id } = req.body || {};
-    if (!license_key || !email || !target_machine_id) return res.status(400).json({ error: "missing_fields" });
+    if (!checkPublicLicenseRate(req, res, "deactivate", 20, 60_000)) return;
+    const { license_key, email, target_machine_id, target_device_id } = req.body || {};
+    const targetRef = String(target_device_id || target_machine_id || "").trim();
+    if (!license_key || !email || !targetRef) return res.status(400).json({ error: "missing_fields" });
     const row = certService.findLicenseByKey(license_key);
     if (!row || row.customer_email.toLowerCase() !== String(email).trim().toLowerCase()) {
       return res.status(404).json({ error: "invalid_credentials" });
@@ -253,10 +285,14 @@ export function createLicenseHub(options = {}) {
         .json({ error: "unlink_limit_reached", message: "Limite mensal de 2 trocas self-service de computador atingido. Contate o suporte." });
     }
     const result = db
-      .prepare(`UPDATE license_machines SET revoked_at = ? WHERE license_id = ? AND machine_id = ? AND revoked_at IS NULL;`)
-      .run(new Date().toISOString(), row.id, String(target_machine_id));
-    if (result.changes > 0) certService.logEvent(row.id, "device_deactivated", "client", { target_machine_id });
-    return res.json({ ok: true, removed: result.changes > 0, devices: certService.listActiveDevices(row.id) });
+      .prepare(
+        `UPDATE license_machines
+         SET revoked_at = ?
+         WHERE license_id = ? AND (machine_id = ? OR id = ?) AND revoked_at IS NULL;`,
+      )
+      .run(new Date().toISOString(), row.id, targetRef, targetRef);
+    if (result.changes > 0) certService.logEvent(row.id, "device_deactivated", "client", { target_ref: targetRef });
+    return res.json({ ok: true, removed: result.changes > 0, devices: certService.listActiveDevicesForClient(row.id) });
   });
 
   router.use(

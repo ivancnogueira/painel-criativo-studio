@@ -3,6 +3,7 @@ import express from "express";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { canonicalizePayload, timingSafeEqualString } from "./license-certificates.js";
 import { createPresignedGetUrl, getObjectFromR2, listObjectsInR2, resolveR2Config } from "./r2-storage.js";
 import {
   compareSemver,
@@ -106,9 +107,54 @@ export function createReleasesFeedRouter(hubApi, options = {}) {
   let lastGithubSyncAt = 0;
   let inFlightGithubSync = null;
 
+  const STRICT_SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+
+  function resolveSafeReleaseFilePath(rawVersion, rawFilename) {
+    const cleanVer = String(rawVersion || "").trim().replace(/^v/i, "");
+    if (!STRICT_SEMVER_RE.test(cleanVer) || cleanVer.includes("..")) return null;
+    const cleanName = path.basename(String(rawFilename || "").trim());
+    if (!cleanName || cleanName === "." || cleanName === "..") return null;
+    const baseDir = path.resolve(releasesDir);
+    const targetPath = path.resolve(baseDir, cleanVer, cleanName);
+    const rel = path.relative(baseDir, targetPath);
+    if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return null;
+    return { cleanVer, cleanName, targetPath };
+  }
+
+  function computeFileSha256Stream(filePath) {
+    return new Promise((resolveHash, rejectHash) => {
+      const hash = crypto.createHash("sha256");
+      const stream = fs.createReadStream(filePath);
+      stream.on("data", (chunk) => hash.update(chunk));
+      stream.on("end", () => resolveHash(hash.digest("hex")));
+      stream.on("error", rejectHash);
+    });
+  }
+
+  function signReleaseManifest(releaseObj) {
+    if (!hubApi?.keys?.privateKeyPem) return releaseObj;
+    const payload = {
+      version: releaseObj.version,
+      channel: releaseObj.channel,
+      published_at: releaseObj.published_at,
+      min_compatible_version: releaseObj.min_compatible_version ?? null,
+      artifacts: (Array.isArray(releaseObj.artifacts) ? releaseObj.artifacts : []).map((a) => ({
+        platform: a.platform,
+        arch: a.arch,
+        filename: a.filename,
+        sha256: a.sha256,
+        size_bytes: a.size_bytes,
+      })),
+    };
+    const signature = crypto
+      .sign(null, Buffer.from(canonicalizePayload(payload), "utf8"), hubApi.keys.privateKeyPem)
+      .toString("base64url");
+    return { ...releaseObj, manifest_signature: signature, key_id: hubApi.keys.keyId };
+  }
+
   function verifyActiveLicenseHeader(req, res) {
-    const licenseKey = String(req.headers["x-criativo-license-key"] || req.query.license_key || "").trim();
-    const machineId = String(req.headers["x-criativo-machine-id"] || req.query.machine_id || "").trim();
+    const licenseKey = String(req.headers["x-criativo-license-key"] || "").trim();
+    const machineId = String(req.headers["x-criativo-machine-id"] || "").trim();
 
     if (!licenseKey) {
       res.status(401).json({ error: "license_required", message: "Chave de licença obrigatória para baixar atualizações." });
@@ -145,19 +191,21 @@ export function createReleasesFeedRouter(hubApi, options = {}) {
   }
 
   function mapReleaseRow(row) {
-    return {
+    return signReleaseManifest({
       version: row.version,
       published_at: row.published_at,
       channel: row.channel,
       changelog_markdown: row.changelog_markdown,
       min_compatible_version: row.min_compatible_version || undefined,
       artifacts: JSON.parse(row.artifacts_json || "[]"),
-    };
+    });
   }
 
   function publishRelease({ version, channel = "stable", changelog_markdown = "", min_compatible_version = null, artifacts = [], hot_bundle = null }) {
-    const cleanVer = String(version || "").trim().replace(/^v/i, "").replace(/[^a-zA-Z0-9._-]/g, "");
-    if (!cleanVer) throw new Error("Versão da release é obrigatória.");
+    const cleanVer = String(version || "").trim().replace(/^v/i, "");
+    if (!cleanVer || !STRICT_SEMVER_RE.test(cleanVer) || cleanVer.includes("..")) {
+      throw new Error("Versão da release inválida (esperado formato SemVer, ex.: 1.3.5).");
+    }
     const cleanChannel = channel === "beta" || isPrereleaseSemver(cleanVer) ? "beta" : "stable";
 
     let mergedArtifacts = Array.isArray(artifacts) ? [...artifacts] : [];
@@ -169,9 +217,12 @@ export function createReleasesFeedRouter(hubApi, options = {}) {
       }
       if (!bundleObj.version) bundleObj = { ...bundleObj, version: cleanVer };
       const bundleFilename = `criativo-update-${cleanVer}.json`;
-      const verDir = path.resolve(releasesDir, cleanVer);
-      fs.mkdirSync(verDir, { recursive: true });
-      const bundlePath = path.resolve(verDir, bundleFilename);
+      const resolvedBundle = resolveSafeReleaseFilePath(cleanVer, bundleFilename);
+      if (!resolvedBundle) {
+        throw new Error("Caminho inválido para gravação do Hot-Bundle.");
+      }
+      fs.mkdirSync(path.dirname(resolvedBundle.targetPath), { recursive: true });
+      const bundlePath = resolvedBundle.targetPath;
       const bundleBuf = Buffer.from(JSON.stringify(bundleObj, null, 2), "utf8");
       fs.writeFileSync(bundlePath, bundleBuf);
       const bundleSha = crypto.createHash("sha256").update(bundleBuf).digest("hex");
@@ -251,34 +302,35 @@ export function createReleasesFeedRouter(hubApi, options = {}) {
     if (artifact.r2_key && r2Cfg.configured) {
       return createPresignedGetUrl({
         objectKey: artifact.r2_key,
-        bucket: artifact.r2_bucket || r2Cfg.privateBucket,
+        bucket: r2Cfg.privateBucket,
         expiresInSeconds,
         responseContentDisposition: `attachment; filename="${path.basename(artifact.filename || "CriativoOS")}"`,
       });
     }
     if (artifact.external_url) {
-      return artifact.external_url;
+      return sanitizeExternalHttpsUrl(artifact.external_url) || null;
     }
     return null;
   }
 
-  function sendArtifactDownload(res, version, artifact) {
-    const cleanVer = String(version || "").replace(/[^a-zA-Z0-9._-]/g, "");
-    const cleanName = path.basename(String(artifact?.filename || ""));
-    if (!cleanVer || !cleanName) {
+  async function sendArtifactDownload(res, version, artifact) {
+    const resolved = resolveSafeReleaseFilePath(version, artifact?.filename);
+    if (!resolved) {
       return res.status(404).json({ error: "artifact_not_found" });
     }
     const targetUrl = resolveDownloadUrlForArtifact(artifact, { expiresInSeconds: 900 });
     if (targetUrl) {
       return res.redirect(302, targetUrl);
     }
-    const filePath = path.resolve(releasesDir, cleanVer, cleanName);
-    if (!filePath.startsWith(path.resolve(releasesDir)) || !fs.existsSync(filePath)) {
+    if (!fs.existsSync(resolved.targetPath)) {
       return res.status(404).json({ error: "artifact_not_found" });
     }
-    const sha256 = crypto.createHash("sha256").update(fs.readFileSync(filePath)).digest("hex");
+    const sha256 =
+      typeof artifact?.sha256 === "string" && /^[a-f0-9]{64}$/i.test(artifact.sha256)
+        ? artifact.sha256.toLowerCase()
+        : await computeFileSha256Stream(resolved.targetPath);
     res.setHeader("X-Criativo-SHA256", sha256);
-    return res.download(filePath, cleanName);
+    return res.download(resolved.targetPath, resolved.cleanName);
   }
 
   async function buildDraftFromGithubPayload(ghData) {
@@ -608,7 +660,7 @@ export function createReleasesFeedRouter(hubApi, options = {}) {
     });
   });
 
-  router.get("/releases/public/:platform", (req, res) => {
+  router.get("/releases/public/:platform", async (req, res) => {
     if (!isPublicDownloadsEnabled()) {
       return res.status(403).json({
         error: "public_downloads_disabled",
@@ -619,7 +671,7 @@ export function createReleasesFeedRouter(hubApi, options = {}) {
     if (!latest) return res.status(404).json({ error: "no_release_published" });
     const art = resolvePlatformArtifact(latest, req.params.platform);
     if (!art) return res.status(404).json({ error: "artifact_not_found" });
-    return sendArtifactDownload(res, latest.version, art);
+    return await sendArtifactDownload(res, latest.version, art);
   });
 
   router.get("/releases/latest", async (req, res) => {
@@ -666,7 +718,7 @@ export function createReleasesFeedRouter(hubApi, options = {}) {
     return res.send(yml);
   });
 
-  router.get("/releases/download/:version/:artifact", (req, res) => {
+  router.get("/releases/download/:version/:artifact", async (req, res) => {
     const lic = verifyActiveLicenseHeader(req, res);
     if (!lic) return;
     const rawVer = String(req.params.version || "").trim().replace(/^v/i, "");
@@ -691,16 +743,16 @@ export function createReleasesFeedRouter(hubApi, options = {}) {
         : arts.find((a) => a.filename === cleanArtifact);
 
     if (found) {
-      return sendArtifactDownload(res, targetVer, found);
+      return await sendArtifactDownload(res, targetVer, found);
     }
 
-    const filePath = path.resolve(releasesDir, targetVer, cleanArtifact);
-    if (!filePath.startsWith(path.resolve(releasesDir)) || !fs.existsSync(filePath)) {
+    const resolvedLocal = resolveSafeReleaseFilePath(targetVer, cleanArtifact);
+    if (!resolvedLocal || !fs.existsSync(resolvedLocal.targetPath)) {
       return res.status(404).json({ error: "artifact_not_found" });
     }
-    const sha256 = crypto.createHash("sha256").update(fs.readFileSync(filePath)).digest("hex");
+    const sha256 = await computeFileSha256Stream(resolvedLocal.targetPath);
     res.setHeader("X-Criativo-SHA256", sha256);
-    return res.download(filePath, cleanArtifact);
+    return res.download(resolvedLocal.targetPath, resolvedLocal.cleanName);
   });
 
   router.get("/admin/releases", hubApi.requireAdmin, (_req, res) => {
@@ -782,7 +834,7 @@ export function createReleasesFeedRouter(hubApi, options = {}) {
         req.headers["x-release-sync-secret"] ||
           String(req.headers.authorization || "").replace(/^Bearer\s+/i, "")
       ).trim();
-      if (!provided || provided !== expectedSecret) {
+      if (!provided || !timingSafeEqualString(provided, expectedSecret)) {
         return res.status(401).json({ error: "invalid_sync_secret" });
       }
     } else {

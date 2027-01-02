@@ -111,16 +111,20 @@ export function createRemoteCloudflareTunnelsRouter({
       ? requireAdmin
       : (_req, res) => res.status(401).json({ ok: false, error: "admin_auth_required" });
 
-  function resolveLicense(licenseKey, { requireActive = true } = {}) {
-    const cleanKey = String(licenseKey || "").trim();
+  function resolveLicensedDevice(req, { requireActive = true } = {}) {
+    const cleanKey = String(req.headers["x-criativo-license-key"] || req.body?.license_key || "").trim();
+    const cleanMachineId = String(req.headers["x-criativo-machine-id"] || req.body?.machine_id || "").trim();
     if (!cleanKey) {
       return { ok: false, status: 400, error: "license_key_required" };
+    }
+    if (!cleanMachineId) {
+      return { ok: false, status: 401, error: "machine_id_required" };
     }
     let license =
       typeof findLicenseByKey === "function"
         ? findLicenseByKey(cleanKey)
         : db
-            .prepare("SELECT id, license_key, status FROM licenses WHERE upper(license_key) = upper(?) LIMIT 1;")
+            .prepare("SELECT id, license_key, status, expires_at FROM licenses WHERE upper(license_key) = upper(?) LIMIT 1;")
             .get(cleanKey);
     if (!license) {
       const aliasRow = db
@@ -128,7 +132,7 @@ export function createRemoteCloudflareTunnelsRouter({
         .get(cleanKey);
       if (aliasRow?.license_id) {
         license = db
-          .prepare("SELECT id, license_key, status FROM licenses WHERE id = ? LIMIT 1;")
+          .prepare("SELECT id, license_key, status, expires_at FROM licenses WHERE id = ? LIMIT 1;")
           .get(aliasRow.license_id);
       }
     }
@@ -138,7 +142,28 @@ export function createRemoteCloudflareTunnelsRouter({
     if (requireActive && license.status !== "active") {
       return { ok: false, status: 403, error: "license_not_active" };
     }
-    return { ok: true, license };
+    if (requireActive && license.expires_at) {
+      const exp = Date.parse(license.expires_at);
+      if (Number.isFinite(exp) && Date.now() > exp) {
+        return { ok: false, status: 403, error: "license_expired" };
+      }
+    }
+    const linked = db
+      .prepare("SELECT 1 FROM license_machines WHERE license_id = ? AND machine_id = ? AND revoked_at IS NULL LIMIT 1;")
+      .get(license.id, cleanMachineId);
+    if (!linked) {
+      return { ok: false, status: 403, error: "machine_not_linked_to_license" };
+    }
+    return { ok: true, license, machineId: cleanMachineId };
+  }
+
+  function isDeviceStillLinked(licenseId, machineId) {
+    if (!machineId) return false;
+    return Boolean(
+      db
+        .prepare("SELECT 1 FROM license_machines WHERE license_id = ? AND machine_id = ? AND revoked_at IS NULL LIMIT 1;")
+        .get(licenseId, machineId),
+    );
   }
 
   async function deleteRemoteCloudflareResources(cfg, row) {
@@ -172,11 +197,11 @@ export function createRemoteCloudflareTunnelsRouter({
       });
     }
 
-    const licCheck = resolveLicense(req.body?.license_key, { requireActive: true });
+    const licCheck = resolveLicensedDevice(req, { requireActive: true });
     if (!licCheck.ok) {
       return res.status(licCheck.status).json({ ok: false, error: licCheck.error });
     }
-    const { license } = licCheck;
+    const { license, machineId } = licCheck;
     const localPort = normalizeLocalPort(req.body?.local_port);
     const nowIso = new Date().toISOString();
 
@@ -186,6 +211,17 @@ export function createRemoteCloudflareTunnelsRouter({
 
     try {
       if (existing) {
+        if (
+          existing.owner_machine_id &&
+          existing.owner_machine_id !== machineId &&
+          isDeviceStillLinked(license.id, existing.owner_machine_id)
+        ) {
+          return res.status(409).json({
+            ok: false,
+            error: "tunnel_owned_by_another_device",
+            message: "Este túnel remoto já está vinculado a outro computador ativo da licença.",
+          });
+        }
         await callCloudflareApi(
           fetchImpl,
           cfg,
@@ -205,9 +241,9 @@ export function createRemoteCloudflareTunnelsRouter({
         }
         db.prepare(
           `UPDATE remote_cloudflare_tunnels
-           SET local_port = ?, status = 'active', updated_at = ?, last_synced_at = ?
+           SET local_port = ?, owner_machine_id = ?, status = 'active', updated_at = ?, last_synced_at = ?
            WHERE id = ?;`,
-        ).run(localPort, nowIso, nowIso, existing.id);
+        ).run(localPort, machineId, nowIso, nowIso, existing.id);
 
         return res.json({
           ok: true,
@@ -282,8 +318,8 @@ export function createRemoteCloudflareTunnelsRouter({
         db.prepare(
           `INSERT INTO remote_cloudflare_tunnels (
              id, license_id, slug, hostname, tunnel_id, dns_record_id,
-             local_port, status, created_at, updated_at, last_synced_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?);`,
+             local_port, status, owner_machine_id, created_at, updated_at, last_synced_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?);`,
         ).run(
           recordId,
           license.id,
@@ -292,6 +328,7 @@ export function createRemoteCloudflareTunnelsRouter({
           createdTunnelId,
           createdDnsRecordId || null,
           localPort,
+          machineId,
           nowIso,
           nowIso,
           nowIso,
@@ -323,9 +360,9 @@ export function createRemoteCloudflareTunnelsRouter({
     }
   });
 
-  // Revoga túnel e registro DNS vinculados à licença
+  // Revoga túnel e registro DNS vinculados à licença (exige dispositivo vinculado/proprietário)
   router.post("/remote-tunnel/revoke", async (req, res) => {
-    const licCheck = resolveLicense(req.body?.license_key, { requireActive: false });
+    const licCheck = resolveLicensedDevice(req, { requireActive: false });
     if (!licCheck.ok) {
       return res.status(licCheck.status).json({ ok: false, error: licCheck.error });
     }
@@ -334,6 +371,17 @@ export function createRemoteCloudflareTunnelsRouter({
       .get(licCheck.license.id);
     if (!existing) {
       return res.json({ ok: true, revoked: false, message: "Nenhum túnel gerenciado vinculado a esta licença." });
+    }
+    if (
+      existing.owner_machine_id &&
+      existing.owner_machine_id !== licCheck.machineId &&
+      isDeviceStillLinked(licCheck.license.id, existing.owner_machine_id)
+    ) {
+      return res.status(409).json({
+        ok: false,
+        error: "tunnel_owned_by_another_device",
+        message: "Apenas o dispositivo proprietário pode revogar este túnel remoto.",
+      });
     }
     const cfg = resolveCloudflareNamedConfig(env, configOverride);
     await deleteRemoteCloudflareResources(cfg, existing);

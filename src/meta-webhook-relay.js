@@ -3,6 +3,12 @@ import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypt
 
 const RELAY_QUEUE_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_RELAY_LOGS = 500;
+const MAX_META_PAYLOAD_BYTES = 256 * 1024;
+const MAX_QUEUE_PER_CHANNEL = 500;
+const META_SIG_FORMAT_RE = /^sha256=[a-f0-9]{64}$/i;
+const META_RATE_WINDOW_MS = 60_000;
+const META_RATE_MAX_PER_CHANNEL = 120;
+const META_RATE_MAX_BUCKETS = 4096;
 
 function sha256Hex(raw) {
   return createHash("sha256").update(String(raw || ""), "utf8").digest("hex");
@@ -332,11 +338,50 @@ export function createMetaWebhookRelayRouter({ db, requireAdmin, findLicenseByKe
     return { ok: true, channel: row };
   }
 
+  const metaRateBuckets = new Map();
+  function checkMetaIngestRate(channelId) {
+    const now = Date.now();
+    if (metaRateBuckets.size > META_RATE_MAX_BUCKETS) {
+      for (const [k, v] of metaRateBuckets.entries()) {
+        if (now > v.resetAt) metaRateBuckets.delete(k);
+      }
+      if (metaRateBuckets.size > META_RATE_MAX_BUCKETS) {
+        const oldest = metaRateBuckets.keys().next().value;
+        if (oldest !== undefined) metaRateBuckets.delete(oldest);
+      }
+    }
+    const bucket = metaRateBuckets.get(channelId);
+    if (!bucket || now > bucket.resetAt) {
+      metaRateBuckets.set(channelId, { count: 1, resetAt: now + META_RATE_WINDOW_MS });
+      return true;
+    }
+    if (bucket.count >= META_RATE_MAX_PER_CHANNEL) return false;
+    bucket.count += 1;
+    return true;
+  }
+
+  const cleanupTimer = setInterval(() => {
+    try {
+      cleanupExpired();
+    } catch {
+      // ignora erro de limpeza em background
+    }
+  }, 5 * 60 * 1000);
+  cleanupTimer.unref?.();
+
   function enqueueAndPush(channelId, rawBody, sigHeader) {
     const eventId = `mq_${randomUUID().slice(0, 14)}`;
     const nowMs = Date.now();
     const createdAt = new Date(nowMs).toISOString();
     const expiresAt = new Date(nowMs + RELAY_QUEUE_TTL_MS).toISOString();
+
+    // Teto FIFO por canal para impedir esgotamento de disco SQLite (ECO-A05)
+    db.prepare(
+      `DELETE FROM meta_relay_queue
+       WHERE channel_id = ? AND id NOT IN (
+         SELECT id FROM meta_relay_queue WHERE channel_id = ? ORDER BY created_at DESC LIMIT ?
+       );`,
+    ).run(channelId, channelId, MAX_QUEUE_PER_CHANNEL - 1);
 
     db.prepare(
       `INSERT INTO meta_relay_queue (id, channel_id, raw_body, signature_header, headers_json, created_at, expires_at)
@@ -378,23 +423,27 @@ export function createMetaWebhookRelayRouter({ db, requireAdmin, findLicenseByKe
     return { eventId, pushedCount };
   }
 
-  // Provisionamento ou rotação de canal vitalício autenticado por licença ativa
+  // Provisionamento ou rotação de canal autenticado por licença ativa + dispositivo vinculado (ECO-C03)
   router.post("/relay/meta/register", (req, res) => {
-    const licenseKey = String(req.body?.license_key || "").trim();
+    const licenseKey = String(req.headers["x-criativo-license-key"] || req.body?.license_key || "").trim();
+    const machineId = String(req.headers["x-criativo-machine-id"] || req.body?.machine_id || "").trim();
     if (!licenseKey) {
       return res.status(400).json({ ok: false, error: "license_key_required" });
+    }
+    if (!machineId) {
+      return res.status(401).json({ ok: false, error: "machine_id_required" });
     }
 
     let license =
       typeof findLicenseByKey === "function"
         ? findLicenseByKey(licenseKey)
-        : db.prepare("SELECT id, status FROM licenses WHERE upper(license_key) = upper(?) LIMIT 1;").get(licenseKey);
+        : db.prepare("SELECT id, status, expires_at FROM licenses WHERE upper(license_key) = upper(?) LIMIT 1;").get(licenseKey);
     if (!license) {
       const aliasRow = db
         .prepare("SELECT license_id FROM license_key_aliases WHERE upper(old_key) = upper(?) LIMIT 1;")
         .get(licenseKey);
       if (aliasRow?.license_id) {
-        license = db.prepare("SELECT id, status FROM licenses WHERE id = ? LIMIT 1;").get(aliasRow.license_id);
+        license = db.prepare("SELECT id, status, expires_at FROM licenses WHERE id = ? LIMIT 1;").get(aliasRow.license_id);
       }
     }
     if (!license) {
@@ -403,10 +452,40 @@ export function createMetaWebhookRelayRouter({ db, requireAdmin, findLicenseByKe
     if (license.status !== "active") {
       return res.status(403).json({ ok: false, error: "license_not_active" });
     }
+    if (license.expires_at) {
+      const exp = Date.parse(license.expires_at);
+      if (Number.isFinite(exp) && Date.now() > exp) {
+        return res.status(403).json({ ok: false, error: "license_expired" });
+      }
+    }
+
+    const linkedDevice = db
+      .prepare("SELECT 1 FROM license_machines WHERE license_id = ? AND machine_id = ? AND revoked_at IS NULL LIMIT 1;")
+      .get(license.id, machineId);
+    if (!linkedDevice) {
+      return res.status(403).json({ ok: false, error: "machine_not_linked_to_license" });
+    }
 
     const existing = db
-      .prepare("SELECT channel_id, verify_token FROM meta_relay_channels WHERE license_id = ? LIMIT 1;")
+      .prepare("SELECT channel_id, verify_token, channel_secret_hash, owner_machine_id FROM meta_relay_channels WHERE license_id = ? LIMIT 1;")
       .get(license.id);
+
+    if (existing && existing.owner_machine_id && existing.owner_machine_id !== machineId) {
+      const ownerStillActive = db
+        .prepare("SELECT 1 FROM license_machines WHERE license_id = ? AND machine_id = ? AND revoked_at IS NULL LIMIT 1;")
+        .get(license.id, existing.owner_machine_id);
+      const currentSecret = String(req.header("x-relay-secret") || req.body?.current_channel_secret || "").trim();
+      const validCurrentSecret = Boolean(
+        currentSecret && safeEqualText(sha256Hex(currentSecret), existing.channel_secret_hash),
+      );
+      if (ownerStillActive && !validCurrentSecret) {
+        return res.status(409).json({
+          ok: false,
+          error: "relay_owned_by_another_device",
+          message: "Este canal Meta Relay pertence a outro dispositivo ativo. Informe x-relay-secret atual ou desvincule o dispositivo antigo.",
+        });
+      }
+    }
 
     const channelId = existing?.channel_id || `mrelay_${randomBytes(10).toString("hex")}`;
     const verifyToken =
@@ -419,14 +498,14 @@ export function createMetaWebhookRelayRouter({ db, requireAdmin, findLicenseByKe
     if (existing) {
       db.prepare(
         `UPDATE meta_relay_channels
-         SET verify_token = ?, channel_secret_hash = ?, rotated_at = ?
+         SET verify_token = ?, channel_secret_hash = ?, owner_machine_id = ?, rotated_at = ?
          WHERE channel_id = ?;`,
-      ).run(verifyToken, sha256Hex(channelSecret), nowIso, channelId);
+      ).run(verifyToken, sha256Hex(channelSecret), machineId, nowIso, channelId);
     } else {
       db.prepare(
-        `INSERT INTO meta_relay_channels (channel_id, license_id, verify_token, channel_secret_hash, created_at, rotated_at)
-         VALUES (?, ?, ?, ?, ?, ?);`,
-      ).run(channelId, license.id, verifyToken, sha256Hex(channelSecret), nowIso, nowIso);
+        `INSERT INTO meta_relay_channels (channel_id, license_id, verify_token, channel_secret_hash, owner_machine_id, created_at, rotated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?);`,
+      ).run(channelId, license.id, verifyToken, sha256Hex(channelSecret), machineId, nowIso, nowIso);
     }
 
     recordRelayLog({
@@ -482,8 +561,24 @@ export function createMetaWebhookRelayRouter({ db, requireAdmin, findLicenseByKe
 
   // Ingestão pública Meta (prefixed /api/webhooks/ para reaproveitar req.rawBody do server.js)
   router.post("/webhooks/meta-relay/:channelId", (req, res) => {
-    cleanupExpired();
     const channelId = String(req.params.channelId || "").trim();
+    if (!checkMetaIngestRate(channelId)) {
+      return res.status(429).json({ ok: false, error: "rate_limited" });
+    }
+
+    const sigHeader = String(req.header("x-hub-signature-256") || "").trim();
+    if (!META_SIG_FORMAT_RE.test(sigHeader)) {
+      return res.status(401).json({ ok: false, error: "missing_or_malformed_hub_signature" });
+    }
+
+    const rawBody =
+      typeof req.rawBody === "string" && req.rawBody.length > 0
+        ? req.rawBody
+        : JSON.stringify(req.body ?? {});
+    if (Buffer.byteLength(rawBody, "utf8") > MAX_META_PAYLOAD_BYTES) {
+      return res.status(413).json({ ok: false, error: "payload_too_large" });
+    }
+
     const channel = db
       .prepare(
         `SELECT c.channel_id, l.status AS license_status
@@ -499,11 +594,6 @@ export function createMetaWebhookRelayRouter({ db, requireAdmin, findLicenseByKe
       return res.status(403).json({ ok: false, error: "license_inactive" });
     }
 
-    const rawBody =
-      typeof req.rawBody === "string" && req.rawBody.length > 0
-        ? req.rawBody
-        : JSON.stringify(req.body ?? {});
-    const sigHeader = String(req.header("x-hub-signature-256") || "").trim() || null;
     const { eventId, pushedCount } = enqueueAndPush(channelId, rawBody, sigHeader);
 
     return res.status(200).json({ ok: true, queued: eventId, pushed_sse: pushedCount });

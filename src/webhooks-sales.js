@@ -180,9 +180,16 @@ export function createSalesWebhooksRouter(hub, options = {}) {
       action = "issued_or_updated";
       licenseKey = lic.license_key;
       notifications = await hub.dispatchLicenseNotifications(lic, { sendEmail: true, sendWhatsApp: Boolean(lic.customer_phone) });
-    } else if (eventClass === "revoked" && buyerEmail) {
-      const lic = hub.revokeLicenseByEmailOrKey({ email: buyerEmail, reason: eventName, actor: provider });
-      action = lic ? "revoked" : "not_found";
+    } else if (eventClass === "revoked" && (buyerEmail || txId)) {
+      const lic = hub.revokeLicenseByEmailOrKey({
+        email: buyerEmail,
+        reason: eventName,
+        actor: provider,
+        transactionId: txId,
+        productId,
+        provider,
+      });
+      action = lic ? (lic._idempotent ? "already_revoked" : "revoked") : "not_found";
       licenseKey = lic?.license_key || null;
     }
 

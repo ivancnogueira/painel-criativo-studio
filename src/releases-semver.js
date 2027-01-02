@@ -48,6 +48,23 @@ export function isPrereleaseSemver(rawVersion) {
   return parseSemverParts(rawVersion).preIds.length > 0;
 }
 
+const SHA256_HEX_RE = /^[a-f0-9]{64}$/i;
+const DEFAULT_ALLOWED_RELEASE_HOSTS = [
+  "github.com",
+  "objects.githubusercontent.com",
+  "release-assets.githubusercontent.com",
+  "painel.criativoaistudio.com.br",
+  "r2.cloudflarestorage.com",
+];
+
+function getAllowedReleaseHosts() {
+  const extra = String(process.env.ALLOWED_RELEASE_HOSTS || "")
+    .split(",")
+    .map((h) => h.trim().toLowerCase())
+    .filter(Boolean);
+  return Array.from(new Set([...DEFAULT_ALLOWED_RELEASE_HOSTS, ...extra]));
+}
+
 export function sanitizeExternalHttpsUrl(rawUrl) {
   if (typeof rawUrl !== "string") return undefined;
   const trimmed = rawUrl.trim();
@@ -55,6 +72,9 @@ export function sanitizeExternalHttpsUrl(rawUrl) {
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol !== "https:") return undefined;
+    const host = parsed.hostname.toLowerCase();
+    const allowed = getAllowedReleaseHosts().some((h) => host === h || host.endsWith(`.${h}`));
+    if (!allowed) return undefined;
     return parsed.toString();
   } catch {
     return undefined;
@@ -71,11 +91,10 @@ export function sanitizeR2Key(rawKey) {
 export function normalizeArtifacts(rawArtifacts) {
   if (!Array.isArray(rawArtifacts)) return [];
   return rawArtifacts
-    .filter((a) => a && typeof a.filename === "string" && typeof a.sha256 === "string")
+    .filter((a) => a && typeof a.filename === "string" && SHA256_HEX_RE.test(String(a.sha256 || "").trim()))
     .map((a) => {
       const externalUrl = sanitizeExternalHttpsUrl(a.external_url);
       const r2Key = sanitizeR2Key(a.r2_key);
-      const r2Bucket = typeof a.r2_bucket === "string" && a.r2_bucket.trim() ? a.r2_bucket.trim() : undefined;
       const installMode =
         a.install_mode === "hot_bundle" || a.install_mode === "native_installer"
           ? a.install_mode
@@ -85,11 +104,10 @@ export function normalizeArtifacts(rawArtifacts) {
         arch: a.arch || "x64",
         filename: path.basename(String(a.filename)),
         sha256: String(a.sha256).trim().toLowerCase(),
-        size_bytes: Number(a.size_bytes) || 0,
+        size_bytes: Math.max(0, Number(a.size_bytes) || 0),
         download_path: a.download_path || "",
         ...(externalUrl ? { external_url: externalUrl } : {}),
         ...(r2Key ? { r2_key: r2Key } : {}),
-        ...(r2Bucket ? { r2_bucket: r2Bucket } : {}),
         ...(installMode ? { install_mode: installMode } : {}),
       };
     });

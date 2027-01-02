@@ -182,6 +182,10 @@ function verifyStripeSignature(rawBody, headerValue, secret, timingSafeEqualStri
     if (k === "v1" && v) v1Signatures.push(v);
   }
   if (!timestamp || v1Signatures.length === 0) return false;
+  const tsNum = Number.parseInt(timestamp, 10);
+  if (!Number.isFinite(tsNum) || Math.abs(Math.floor(Date.now() / 1000) - tsNum) > 300) {
+    return false;
+  }
   const expected = crypto
     .createHmac("sha256", secret)
     .update(`${timestamp}.${rawBody}`)

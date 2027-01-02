@@ -346,7 +346,15 @@ export function createIntegrationProcessor(hub, { loadRules }) {
             timingSafeEqualString(genericHmacSig, crypto.createHmac("sha256", headerSecret).update(rawBodyStr).digest("hex").toLowerCase()))),
     );
 
-    if (!urlTokenValid && !headerTokenValid && !hmacValid) {
+    const isStripeWithSecret = integration.platform === "stripe" && Boolean(headerSecret);
+    const usesHeaderSecretMode = integration.auth_mode === "header_secret" && Boolean(headerSecret);
+    const isAuthenticated = isStripeWithSecret
+      ? hmacValid
+      : usesHeaderSecretMode
+        ? headerTokenValid || hmacValid
+        : urlTokenValid || headerTokenValid || hmacValid;
+
+    if (!isAuthenticated) {
       recordIntegrationDelivery({
         integration,
         transactionId: `auth_err_${Date.now()}`,

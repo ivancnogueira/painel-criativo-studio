@@ -38,11 +38,26 @@ test("DM47-03 Painel Relay: registra canal com licenca ativa, responde hub.chall
       durationDays: 365,
     });
     const licenseKey = lic.license_key;
-
-    // 1. Registra canal autenticado pela licenca
-    const regRes = await fetch(`${painel.baseUrl}/api/relay/meta/register`, {
+    const machineId = "mach-relay-01";
+    const actRes = await fetch(`${painel.baseUrl}/api/licenses/activate`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ license_key: licenseKey, email: "cliente@exemplo.invalid", machine_id: machineId }),
+    });
+    assert.equal(actRes.status, 200);
+
+    // 0. Sem machine_id deve ser bloqueado (ECO-C03)
+    const noMachineRes = await fetch(`${painel.baseUrl}/api/relay/meta/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ license_key: licenseKey }),
+    });
+    assert.equal(noMachineRes.status, 401);
+
+    // 1. Registra canal autenticado pela licenca + machine_id vinculado
+    const regRes = await fetch(`${painel.baseUrl}/api/relay/meta/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Criativo-Machine-Id": machineId },
       body: JSON.stringify({ license_key: licenseKey }),
     });
     assert.equal(regRes.status, 200);
@@ -54,7 +69,7 @@ test("DM47-03 Painel Relay: registra canal com licenca ativa, responde hub.chall
     // Licenca invalida deve falhar
     const badReg = await fetch(`${painel.baseUrl}/api/relay/meta/register`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "X-Criativo-Machine-Id": machineId },
       body: JSON.stringify({ license_key: "CHAVE-INEXISTENTE" }),
     });
     assert.equal(badReg.status, 404);
@@ -66,13 +81,21 @@ test("DM47-03 Painel Relay: registra canal com licenca ativa, responde hub.chall
     assert.equal(challengeRes.status, 200);
     assert.equal(await challengeRes.text(), "123456789");
 
-    // 3. Ingestao Meta preservando rawBody e assinatura
+    // 3. Ingestao Meta preservando rawBody e assinatura (exige formato sha256=<64hex> - ECO-A05)
     const samplePayload = JSON.stringify({ object: "instagram", entry: [{ id: "1", changes: [] }] });
+    const badSigRes = await fetch(`${painel.baseUrl}${regJson.webhook_url_path}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: samplePayload,
+    });
+    assert.equal(badSigRes.status, 401);
+
+    const validSigHeader = `sha256=${"a".repeat(64)}`;
     const hookRes = await fetch(`${painel.baseUrl}${regJson.webhook_url_path}`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "x-hub-signature-256": "sha256=deadbeef",
+        "x-hub-signature-256": validSigHeader,
       },
       body: samplePayload,
     });
@@ -90,7 +113,7 @@ test("DM47-03 Painel Relay: registra canal com licenca ativa, responde hub.chall
     const pullJson = await pullRes.json();
     assert.equal(pullJson.items.length, 1);
     assert.equal(pullJson.items[0].raw_body, samplePayload);
-    assert.equal(pullJson.items[0].signature_header, "sha256=deadbeef");
+    assert.equal(pullJson.items[0].signature_header, validSigHeader);
 
     const ackRes = await fetch(`${painel.baseUrl}/api/relay/meta/ack`, {
       method: "POST",

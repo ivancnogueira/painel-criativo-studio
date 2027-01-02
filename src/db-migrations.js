@@ -1,4 +1,13 @@
+const SAFE_SQL_IDENT_RE = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
+
+function assertSafeSqlIdent(ident, kind = "identificador") {
+  if (!SAFE_SQL_IDENT_RE.test(String(ident || ""))) {
+    throw new Error(`SQL ${kind} inválido em migração: ${String(ident)}`);
+  }
+}
+
 export function ensureColumns(db, tableName, columns) {
+  assertSafeSqlIdent(tableName, "tabela");
   const existing = new Set(
     db
       .prepare(`PRAGMA table_info(${tableName});`)
@@ -6,6 +15,7 @@ export function ensureColumns(db, tableName, columns) {
       .map((col) => col.name),
   );
   for (const { name, definition } of columns) {
+    assertSafeSqlIdent(name, "coluna");
     if (!existing.has(name)) {
       db.exec(`ALTER TABLE ${tableName} ADD COLUMN ${name} ${definition};`);
     }
@@ -13,6 +23,7 @@ export function ensureColumns(db, tableName, columns) {
 }
 
 export function rebuildTableIfCheckContains(db, tableName, predicateOrNeedle, createNewSql, recreateIndexesSql = "") {
+  assertSafeSqlIdent(tableName, "tabela");
   const row = db.prepare(`SELECT sql FROM sqlite_master WHERE type='table' AND name = ?;`).get(tableName);
   if (!row) return false;
   const tableSql = String(row.sql || "");
@@ -618,12 +629,21 @@ export function ensureSchemaAndMigrations(db) {
       dns_record_id TEXT,
       local_port INTEGER NOT NULL DEFAULT 3000,
       status TEXT NOT NULL DEFAULT 'active',
+      owner_machine_id TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
       last_synced_at TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_remote_cf_tunnels_license ON remote_cloudflare_tunnels(license_id);
   `);
+
+  ensureColumns(db, "remote_cloudflare_tunnels", [
+    { name: "owner_machine_id", definition: "TEXT" },
+  ]);
+
+  ensureColumns(db, "meta_relay_channels", [
+    { name: "owner_machine_id", definition: "TEXT" },
+  ]);
 
   // Define o link padrão da Comunidade de Suporte (WhatsApp) uma única vez caso esteja vazio em bancos existentes
   const supportSeeded = db

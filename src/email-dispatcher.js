@@ -554,17 +554,36 @@ export function createEmailDispatcher({
     };
   }
 
+  const ALLOWED_EMAIL_PROVIDERS = new Set(["none", "smtp", "resend"]);
+  const sanitizeDownloadLink = (raw) => {
+    const val = String(raw || "").trim();
+    if (!val) return "";
+    if (val.startsWith("/api/")) return val;
+    return sanitizeSupportUrl(val);
+  };
+  const sanitizeHeaderValue = (raw) => String(raw || "").replace(/[\r\n]+/g, " ").trim();
+
   function saveConfig(input = {}) {
-    if (input.provider !== undefined) vault.setSetting("email_provider", String(input.provider));
-    if (input.smtpHost !== undefined) vault.setSetting("smtp_host", String(input.smtpHost).trim());
+    if (input.provider !== undefined) {
+      const cleanProv = String(input.provider || "").trim().toLowerCase();
+      vault.setSetting("email_provider", ALLOWED_EMAIL_PROVIDERS.has(cleanProv) ? cleanProv : "none");
+    }
+    if (input.smtpHost !== undefined) {
+      const nextHost = sanitizeHeaderValue(input.smtpHost);
+      const prevHost = String(vault.getSetting("smtp_host", process.env.SMTP_HOST || "")).trim();
+      if (prevHost && nextHost.toLowerCase() !== prevHost.toLowerCase() && !String(input.smtpPass || "").trim()) {
+        vault.setSetting("smtp_pass", "", { isSecret: true });
+      }
+      vault.setSetting("smtp_host", nextHost);
+    }
     if (input.smtpPort !== undefined) vault.setSetting("smtp_port", Number(input.smtpPort) || 465);
     if (input.smtpSecure !== undefined) vault.setSetting("smtp_secure", Boolean(input.smtpSecure));
-    if (input.smtpUser !== undefined) vault.setSetting("smtp_user", String(input.smtpUser).trim());
+    if (input.smtpUser !== undefined) vault.setSetting("smtp_user", sanitizeHeaderValue(input.smtpUser));
     if (input.smtpPass !== undefined && String(input.smtpPass).trim() !== "") {
       vault.setSetting("smtp_pass", String(input.smtpPass), { isSecret: true });
     }
-    if (input.fromName !== undefined) vault.setSetting("smtp_from_name", String(input.fromName).trim());
-    if (input.fromEmail !== undefined) vault.setSetting("smtp_from_email", String(input.fromEmail).trim());
+    if (input.fromName !== undefined) vault.setSetting("smtp_from_name", sanitizeHeaderValue(input.fromName).replace(/["\\]/g, ""));
+    if (input.fromEmail !== undefined) vault.setSetting("smtp_from_email", sanitizeHeaderValue(input.fromEmail).replace(/[<>"\s]/g, ""));
     if (input.resendApiKey !== undefined && String(input.resendApiKey).trim() !== "") {
       vault.setSetting("resend_api_key", String(input.resendApiKey).trim(), { isSecret: true });
     }
@@ -572,7 +591,11 @@ export function createEmailDispatcher({
       vault.setSetting("use_manual_download_links", Boolean(input.useManualDownloadLinks));
     }
     if (input.downloadLinks && typeof input.downloadLinks === "object") {
-      vault.setSetting("download_links", input.downloadLinks);
+      vault.setSetting("download_links", {
+        windows: sanitizeDownloadLink(input.downloadLinks.windows),
+        macos: sanitizeDownloadLink(input.downloadLinks.macos),
+        linux: sanitizeDownloadLink(input.downloadLinks.linux),
+      });
     }
     if (input.supportGroupUrl !== undefined) {
       vault.setSetting("support_group_url", sanitizeSupportUrl(input.supportGroupUrl));
@@ -647,7 +670,9 @@ export function createEmailDispatcher({
         subject: cfg.workshopSubject,
       },
     });
-    const fromHeader = cfg.fromName ? `"${cfg.fromName}" <${cfg.fromEmail}>` : cfg.fromEmail;
+    const safeFromName = sanitizeHeaderValue(cfg.fromName).replace(/["\\]/g, "");
+    const safeFromEmail = sanitizeHeaderValue(cfg.fromEmail).replace(/[<>"\s]/g, "");
+    const fromHeader = safeFromName ? `"${safeFromName}" <${safeFromEmail}>` : safeFromEmail;
 
     try {
       if (cfg.provider === "resend") {

@@ -18,7 +18,11 @@ export function escapeHtml(value) {
 export async function api(url, opts = {}) {
   const res = await fetch(url, {
     credentials: "include",
-    headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
+    headers: {
+      "Content-Type": "application/json",
+      "X-Requested-With": "CriativoPainel",
+      ...(opts.headers || {}),
+    },
     ...opts,
   });
   const data = await res.json().catch(() => ({}));

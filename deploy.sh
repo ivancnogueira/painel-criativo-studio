@@ -20,21 +20,19 @@ abortar_com_erro() {
   exit 1
 }
 
-# 1. Configurar Git na pasta atual sem sobrescrever origin autenticado existente
+# 1. Configurar Git na pasta atual sem persistir GITHUB_TOKEN em .git/config nem poluir ~/.gitconfig
 CURRENT_DIR="$(pwd)"
-git config --global --add safe.directory "$CURRENT_DIR" 2>/dev/null || true
+GIT_SAFE_ARGS=(-c "safe.directory=${CURRENT_DIR}")
 
 if [ ! -d ".git" ]; then
   echo "📥 Inicializando repositório Git na pasta atual..."
-  git init -b "$BRANCH" || abortar_com_erro "Falha ao inicializar repositório Git."
+  git "${GIT_SAFE_ARGS[@]}" init -b "$BRANCH" || abortar_com_erro "Falha ao inicializar repositório Git."
 fi
 
 if [ -n "${PAINEL_REPO_URL:-}" ]; then
   TARGET_URL="$PAINEL_REPO_URL"
-elif [ -n "${GITHUB_TOKEN:-}" ]; then
-  TARGET_URL="https://${GITHUB_TOKEN}@github.com/ivancnogueira/painel-criativo-studio.git"
 else
-  EXISTING_ORIGIN="$(git remote get-url origin 2>/dev/null || true)"
+  EXISTING_ORIGIN="$(git "${GIT_SAFE_ARGS[@]}" remote get-url origin 2>/dev/null || true)"
   if [ -n "$EXISTING_ORIGIN" ]; then
     TARGET_URL="$EXISTING_ORIGIN"
   else
@@ -42,24 +40,33 @@ else
   fi
 fi
 
-if git remote get-url origin >/dev/null 2>&1; then
-  git remote set-url origin "$TARGET_URL" || abortar_com_erro "Falha ao atualizar remote origin."
+if git "${GIT_SAFE_ARGS[@]}" remote get-url origin >/dev/null 2>&1; then
+  git "${GIT_SAFE_ARGS[@]}" remote set-url origin "$TARGET_URL" || abortar_com_erro "Falha ao atualizar remote origin."
 else
-  git remote add origin "$TARGET_URL" || abortar_com_erro "Falha ao adicionar remote origin."
+  git "${GIT_SAFE_ARGS[@]}" remote add origin "$TARGET_URL" || abortar_com_erro "Falha ao adicionar remote origin."
+fi
+
+GIT_AUTH_ARGS=()
+if [ -n "${GITHUB_TOKEN:-}" ]; then
+  AUTH_B64="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')"
+  GIT_AUTH_ARGS=(-c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}")
 fi
 
 # 2. Baixar atualizações da branch main (.env e dados/ estão no .gitignore e são preservados)
 echo "📦 Baixando atualizações de origin/$BRANCH..."
-git fetch origin "$BRANCH" || abortar_com_erro "Falha ao buscar dados do GitHub. Verifique acesso/rede ou GITHUB_TOKEN se o repo for privado."
-git checkout -B "$BRANCH" "origin/$BRANCH" >/dev/null 2>&1 || git reset --hard "origin/$BRANCH" || abortar_com_erro "Falha ao sincronizar arquivos."
-git reset --hard "origin/$BRANCH" || abortar_com_erro "Falha ao aplicar código mais recente."
+git "${GIT_SAFE_ARGS[@]}" "${GIT_AUTH_ARGS[@]}" fetch origin "$BRANCH" || abortar_com_erro "Falha ao buscar dados do GitHub. Verifique acesso/rede ou GITHUB_TOKEN se o repo for privado."
+git "${GIT_SAFE_ARGS[@]}" checkout -B "$BRANCH" "origin/$BRANCH" >/dev/null 2>&1 || git "${GIT_SAFE_ARGS[@]}" reset --hard "origin/$BRANCH" || abortar_com_erro "Falha ao sincronizar arquivos."
+git "${GIT_SAFE_ARGS[@]}" reset --hard "origin/$BRANCH" || abortar_com_erro "Falha ao aplicar código mais recente."
 
 # Garantir permissão de execução nos scripts shell
 chmod +x deploy.sh 2>/dev/null || true
 chmod +x scripts/*.sh 2>/dev/null || true
 
-# 3. Garantir diretórios persistentes e validar Node.js >= 22
+# 3. Garantir diretórios persistentes com permissões estritas (600/700) e validar Node.js >= 22
 mkdir -p dados logs
+chmod 700 dados logs 2>/dev/null || true
+[ -f ".env" ] && chmod 600 .env 2>/dev/null || true
+chmod 600 dados/*.db* dados/.vault-master.key dados/license-keys.json 2>/dev/null || true
 
 if ! command -v node >/dev/null 2>&1; then
   abortar_com_erro "Node.js não encontrado no PATH. Configure Node v22+ no aaPanel."

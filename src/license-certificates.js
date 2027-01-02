@@ -85,7 +85,10 @@ export function resolveSigningKeys({ privateKeyPem, publicKeyPem, dataDir }) {
 export function createLicenseCertificateService({ db, keys, plansManager }) {
   function signCertificate(licenseRow, machineId, extraMeta = {}) {
     const now = new Date();
-    const graceUntil = new Date(now.getTime() + GRACE_PERIOD_DAYS * 24 * 60 * 60 * 1000);
+    const rawGraceMs = now.getTime() + GRACE_PERIOD_DAYS * 24 * 60 * 60 * 1000;
+    const expMs = licenseRow.expires_at ? Date.parse(licenseRow.expires_at) : NaN;
+    const effectiveGraceMs = Number.isFinite(expMs) ? Math.min(rawGraceMs, expMs) : rawGraceMs;
+    const graceUntil = new Date(effectiveGraceMs);
     const limits = plansManager.computeEffectiveLicenseLimits(licenseRow);
     const payload = {
       version: 1,
@@ -116,13 +119,28 @@ export function createLicenseCertificateService({ db, keys, plansManager }) {
   function listActiveDevices(licenseId, currentMachineId) {
     const rows = db
       .prepare(
-        `SELECT machine_id, hostname, os_platform, app_version, first_activated_at, last_heartbeat_at
+        `SELECT id AS device_id, machine_id, hostname, os_platform, app_version, first_activated_at, last_heartbeat_at
          FROM license_machines WHERE license_id = ? AND revoked_at IS NULL ORDER BY last_heartbeat_at DESC;`,
       )
       .all(licenseId);
     return rows.map((row) => ({
       ...row,
       is_current_machine: currentMachineId ? row.machine_id === currentMachineId : false,
+    }));
+  }
+
+  /** Versão segura para clientes públicos: nunca expõe machine_id bruto de outros computadores (ECO-A06). */
+  function listActiveDevicesForClient(licenseId, currentMachineId) {
+    return listActiveDevices(licenseId, currentMachineId).map((row) => ({
+      device_id: row.device_id,
+      machine_id: row.is_current_machine ? row.machine_id : row.device_id,
+      machine_hint: row.machine_id && row.machine_id.length > 6 ? `••••${row.machine_id.slice(-4)}` : "••••",
+      hostname: row.hostname,
+      os_platform: row.os_platform,
+      app_version: row.app_version,
+      first_activated_at: row.first_activated_at,
+      last_heartbeat_at: row.last_heartbeat_at,
+      is_current_machine: row.is_current_machine,
     }));
   }
 
@@ -190,6 +208,7 @@ export function createLicenseCertificateService({ db, keys, plansManager }) {
   return {
     signCertificate,
     listActiveDevices,
+    listActiveDevicesForClient,
     logEvent,
     listLicenseAliases,
     findLicenseByKey,

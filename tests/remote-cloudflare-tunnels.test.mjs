@@ -117,11 +117,26 @@ test("Named Tunnel: provisiona novo (1 nivel r-<hex>), reutiliza atualizando por
       planTier: "individual",
       durationDays: 365,
     });
+    const machineId = "mach-cftun-01";
+    const actRes = await fetch(`${painel.baseUrl}/api/licenses/activate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ license_key: lic.license_key, email: "teste@exemplo.invalid", machine_id: machineId }),
+    });
+    assert.equal(actRes.status, 200);
+
+    // Sem machine_id deve bloquear (401 - ECO-C03)
+    const noMachRes = await fetch(`${painel.baseUrl}/api/remote-tunnel/provision`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ license_key: lic.license_key, local_port: 3117 }),
+    });
+    assert.equal(noMachRes.status, 401);
 
     // Licença inexistente
     const badRes = await fetch(`${painel.baseUrl}/api/remote-tunnel/provision`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "X-Criativo-Machine-Id": machineId },
       body: JSON.stringify({ license_key: "INEXISTENTE", local_port: 3117 }),
     });
     assert.equal(badRes.status, 404);
@@ -129,7 +144,7 @@ test("Named Tunnel: provisiona novo (1 nivel r-<hex>), reutiliza atualizando por
     // Provisionamento inicial
     const provRes = await fetch(`${painel.baseUrl}/api/remote-tunnel/provision`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "X-Criativo-Machine-Id": machineId },
       body: JSON.stringify({ license_key: lic.license_key, local_port: 3117 }),
     });
     assert.equal(provRes.status, 200);
@@ -144,7 +159,7 @@ test("Named Tunnel: provisiona novo (1 nivel r-<hex>), reutiliza atualizando por
     // Reuso idempotente atualizando porta para 3200
     const reuseRes = await fetch(`${painel.baseUrl}/api/remote-tunnel/provision`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "X-Criativo-Machine-Id": machineId },
       body: JSON.stringify({ license_key: lic.license_key, local_port: 3200 }),
     });
     assert.equal(reuseRes.status, 200);
@@ -159,7 +174,7 @@ test("Named Tunnel: provisiona novo (1 nivel r-<hex>), reutiliza atualizando por
     // Revogação remove DNS e túnel da Cloudflare + SQLite
     const revRes = await fetch(`${painel.baseUrl}/api/remote-tunnel/revoke`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "X-Criativo-Machine-Id": machineId },
       body: JSON.stringify({ license_key: lic.license_key }),
     });
     assert.equal(revRes.status, 200);
@@ -199,9 +214,15 @@ test("Named Tunnel: rollback apaga tunel na Cloudflare quando criacao do DNS fal
       planTier: "individual",
       durationDays: 365,
     });
-    const res = await fetch(`${painel.baseUrl}/api/remote-tunnel/provision`, {
+    const rbMach = "mach-cftun-rb";
+    await fetch(`${painel.baseUrl}/api/licenses/activate`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ license_key: lic.license_key, email: "rb@exemplo.invalid", machine_id: rbMach }),
+    });
+    const res = await fetch(`${painel.baseUrl}/api/remote-tunnel/provision`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Criativo-Machine-Id": rbMach },
       body: JSON.stringify({ license_key: lic.license_key, local_port: 3000 }),
     });
     assert.equal(res.status, 429);
